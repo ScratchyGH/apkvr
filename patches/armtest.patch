@@ -1,0 +1,203 @@
+diff --git a/src/tests/hello_xr/gorilla.h b/src/tests/hello_xr/gorilla.h
+new file mode 100644
+index 0000000..e32470c
+--- /dev/null
++++ b/src/tests/hello_xr/gorilla.h
+@@ -0,0 +1,64 @@
++#pragma once
++#include "vec.h"
++#include <vector>
++struct Plane{Vec n;float d;};
++struct World{std::vector<Plane> planes;float r=0.05f;
++bool sweep(Vec from,Vec d,Vec& end,Vec* normal=nullptr){
++float best=2;Vec n;
++for(auto& p:planes){
++float a=dot(p.n,from)-p.d-r,b=dot(p.n,from+d)-p.d-r;
++if(b<0&&a>=-1e-4f){float t=a<=0?0:a/(a-b);if(t<best){best=t;n=p.n;}}
++}
++if(best>1){end=from+d;return false;}
++end=from+d*best;
++if(normal)*normal=n;
++return true;
++}
++bool cast(Vec from,Vec d,Vec& end,bool single){
++Vec n;
++if(!sweep(from,d,end,&n))return false;
++Vec left=from+d-end;
++Vec slide=(left-n*dot(left,n))*(single?0.03f:0.001f);
++Vec e;
++sweep(end,slide,e);
++end=e;
++return true;
++}
++};
++struct Gorilla{
++World w;Vec rig,vel;float bodyBelow;
++Vec last[2];bool was[2]{};
++std::vector<Vec> hist=std::vector<Vec>(10);int hi=0;Vec avg,lastPos;
++Vec clampArm(Vec h,Vec head){Vec d=h-head;float l=length(d);return l<1.5f?h:head+d*(1.5f/l);}
++void step(Vec headLocal,Vec handLocal[2],float dt){
++bool col[2]{};
++Vec first[2];
++Vec head=rig+headLocal;
++auto cur=[&](int i){return clampArm(rig+handLocal[i],rig+headLocal);};
++for(int i=0;i<2;i++){
++Vec d=cur(i)-last[i]+Vec{0,-2*9.8f*dt*dt,0},e;
++if(w.cast(last[i],d,e,true)){first[i]=(was[i]?last[i]:e)-cur(i);vel={};col[i]=true;}
++}
++Vec m=(col[0]||was[0])&&(col[1]||was[1])?(first[0]+first[1])*0.5f:first[0]+first[1];
++rig=rig+m;
++for(int i=0;i<2;i++){
++Vec d=cur(i)-last[i],e;
++if(w.cast(last[i],d,e,!((col[0]||was[0])&&(col[1]||was[1])))){last[i]=e;col[i]=true;}
++else last[i]=cur(i);
++}
++Vec v=(rig-lastPos)*(1/dt);
++avg=avg+(v-hist[hi])*(1.0f/hist.size());
++hist[hi]=v;hi=(hi+1)%hist.size();lastPos=rig;
++if(col[0]||col[1])if(length(avg)>0.3f)vel=length(avg)*1.1f>6.5f?avg*(6.5f/length(avg)):avg*1.1f;
++for(int i=0;i<2;i++){
++if(col[i]&&length(cur(i)-last[i])>1){last[i]=cur(i);col[i]=false;}
++was[i]=col[i];
++}
++(void)head;
++vel.y-=9.8f*dt;
++rig=rig+vel*dt;
++float feet=rig.y+headLocal.y-bodyBelow;
++if(feet<0){rig.y-=feet;vel.y=std::max(vel.y,0.0f);vel.x*=0.9f;vel.z*=0.9f;}
++for(auto& p:w.planes)if(std::fabs(p.n.y)<0.5f){float g=dot(p.n,rig+headLocal)-p.d-0.25f;if(g<0){rig=rig+p.n*-g;float q=dot(vel,p.n);if(q<0)vel=vel-p.n*q;}}
++}
++};
+diff --git a/src/tests/hello_xr/main.cpp b/src/tests/hello_xr/main.cpp
+index 9676bb1..efc08a9 100644
+--- a/src/tests/hello_xr/main.cpp
++++ b/src/tests/hello_xr/main.cpp
+@@ -268,7 +268,7 @@ void android_main(struct android_app* app) {
+                 // If the timeout is negative, waits indefinitely until an event appears.
+                 const int timeoutMilliseconds =
+                     (!appState.Resumed && !program->IsSessionRunning() && app->destroyRequested == 0) ? -1 : 0;
+-                if (ALooper_pollAll(timeoutMilliseconds, nullptr, &events, (void**)&source) < 0) {
++                if (ALooper_pollOnce(timeoutMilliseconds, nullptr, &events, (void**)&source) < 0) {
+                     break;
+                 }
+ 
+diff --git a/src/tests/hello_xr/openxr_program.cpp b/src/tests/hello_xr/openxr_program.cpp
+index 7f8bc65..11c6fe5 100644
+--- a/src/tests/hello_xr/openxr_program.cpp
++++ b/src/tests/hello_xr/openxr_program.cpp
+@@ -16,7 +16,12 @@
+ #include <inttypes.h>
+ #include <set>
+ 
++#include "gorilla.h"
+ namespace {
++static Gorilla rigBody;
++static bool rigReady=false;
++static Vec rigHand[2],rigHead;
++
+ 
+ #if !defined(XR_USE_PLATFORM_WIN32)
+ #define strcpy_s(dest, source) strncpy((dest), (source), sizeof(dest))
+@@ -961,9 +966,17 @@ struct OpenXrProgram : IOpenXrProgram {
+         XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+         std::vector<XrCompositionLayerProjectionView> projectionLayerViews;
+         std::vector<XrCompositionLayerDepthInfoKHR> depthInfos;
++        XrCompositionLayerQuad menu{XR_TYPE_COMPOSITION_LAYER_QUAD};
+         if (frameState.shouldRender == XR_TRUE) {
+             if (RenderLayer(frameState.predictedDisplayTime, projectionLayerViews, depthInfos, layer)) {
+                 layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));
++                menu.space = m_appSpace;
++                menu.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
++                menu.subImage = projectionLayerViews[0].subImage;
++                menu.pose.orientation.w = 1;
++                menu.pose.position = {-1.3f, 0.5f, -2.2f};
++                menu.size = {1.2f, 0.675f};
++                layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&menu));
+             }
+         }
+ 
+@@ -1031,7 +1044,8 @@ struct OpenXrProgram : IOpenXrProgram {
+                 if ((spaceLocation.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+                     (spaceLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+                     float scale = 0.1f * m_input.handScale[hand];
+-                    cubes.push_back(Cube{spaceLocation.pose, {scale, scale, scale}});
++                    rigHand[hand]={spaceLocation.pose.position.x,spaceLocation.pose.position.y,spaceLocation.pose.position.z};
++cubes.push_back(Cube{spaceLocation.pose, {scale, scale, scale}});
+                 }
+             } else {
+                 // Tracking loss is expected when the hand is not active so only log a message
+@@ -1044,6 +1058,29 @@ struct OpenXrProgram : IOpenXrProgram {
+             }
+         }
+ 
++        
++        rigHead={m_views[0].pose.position.x,m_views[0].pose.position.y,m_views[0].pose.position.z};
++        static XrTime lastStep=0;
++        if(!rigReady&&rigHand[0].y!=0){
++            rigReady=true;
++            rigBody.bodyBelow=0.7f;
++            rigBody.w.planes.push_back({{0,1,0},0});
++            rigBody.rig={0,0.7f-rigHead.y,0};
++            rigBody.lastPos=rigBody.rig;
++            for(int h=0;h<2;h++)rigBody.last[h]=rigBody.rig+rigHand[h];
++        }else if(rigReady&&predictedDisplayTime>lastStep){
++            float dt=std::min((predictedDisplayTime-lastStep)/1e9f,0.05f);
++            rigBody.step(rigHead,rigHand,dt);
++            static float shown=0;
++            shown+=dt;
++            if(shown>0.25f){shown=0;Log::Write(Log::Level::Info, Fmt("RIG %.2f %.2f %.2f", rigBody.rig.x, rigBody.rig.y+rigHead.y, rigBody.rig.z));}
++        }
++        lastStep=predictedDisplayTime;
++        for(int gx=-4;gx<=4;gx++)for(int gz=-9;gz<=2;gz++){
++            Vec at=Vec{gx*1.5f,-0.05f,gz*1.5f}+Vec{std::round(rigBody.rig.x/1.5f)*1.5f,0,std::round(rigBody.rig.z/1.5f)*1.5f}-rigBody.rig;
++            cubes.push_back(Cube{{{0,0,0,1},{at.x,at.y,at.z}},{1.3f,0.1f,1.3f}});
++        }
++
+         // Render view to the appropriate part of the swapchain image.
+         for (uint32_t i = 0; i < viewCountOutput; i++) {
+             // Each view has a separate swapchain which is acquired, rendered to, and released.
+diff --git a/src/tests/hello_xr/vec.h b/src/tests/hello_xr/vec.h
+new file mode 100644
+index 0000000..cb4c388
+--- /dev/null
++++ b/src/tests/hello_xr/vec.h
+@@ -0,0 +1,39 @@
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++struct Vec{float x=0,y=0,z=0;};
++struct Quat{float x=0,y=0,z=0,w=1;};
++struct Pose{Quat q;Vec p;};
++inline Vec operator+(Vec a,Vec b){return {a.x+b.x,a.y+b.y,a.z+b.z};}
++inline Vec operator-(Vec a,Vec b){return {a.x-b.x,a.y-b.y,a.z-b.z};}
++inline Vec operator*(Vec a,float s){return {a.x*s,a.y*s,a.z*s};}
++inline float dot(Vec a,Vec b){return a.x*b.x+a.y*b.y+a.z*b.z;}
++inline Vec cross(Vec a,Vec b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
++inline float length(Vec a){return std::sqrt(dot(a,a));}
++inline Quat operator*(Quat a,Quat b){
++return {a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z};
++}
++inline Quat inverse(Quat q){return {-q.x,-q.y,-q.z,q.w};}
++inline Vec rotate(Quat q,Vec v){
++Quat r=q*Quat{v.x,v.y,v.z,0}*inverse(q);
++return {r.x,r.y,r.z};
++}
++inline Pose operator*(Pose a,Pose b){return {a.q*b.q,a.p+rotate(a.q,b.p)};}
++inline Pose inverse(Pose p){
++Quat q=inverse(p.q);
++Vec v=rotate(q,p.p);
++return {q,{-v.x,-v.y,-v.z}};
++}
++inline Quat turn(float yaw,float pitch=0){
++return Quat{0,std::sin(yaw/2),0,std::cos(yaw/2)}*Quat{std::sin(pitch/2),0,0,std::cos(pitch/2)};
++}
++inline Quat facing(Vec d){return turn(std::atan2(-d.x,-d.z),std::atan2(d.y,std::hypot(d.x,d.z)));}
++inline Vec mix(Vec a,Vec b,float t){
++t=std::clamp(t,0.0f,1.0f);
++return a+(b-a)*t;
++}
++inline float ease(float t){
++t=std::clamp(t,0.0f,1.0f);
++return t*t*(3-2*t);
++}

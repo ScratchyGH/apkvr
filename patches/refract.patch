@@ -1,0 +1,396 @@
+diff --git a/android-runtime/CMakeLists.txt b/android-runtime/CMakeLists.txt
+index c8c07a2..009859d 100644
+--- a/android-runtime/CMakeLists.txt
++++ b/android-runtime/CMakeLists.txt
+@@ -3,6 +3,7 @@ add_library(openxr_runtime SHARED
+   session.cpp
+   pose_client.cpp
+   game_patches.cpp
++  quality.cpp
+   swapchain.cpp
+   input.cpp
+   vulkan_backend.cpp
+diff --git a/android-runtime/game_patches.cpp b/android-runtime/game_patches.cpp
+index 2bd7d16..3df370a 100644
+--- a/android-runtime/game_patches.cpp
++++ b/android-runtime/game_patches.cpp
+@@ -190,7 +190,7 @@ void apply_unity_quality()
+     if (target <= 0) return;
+     // Unity's quality setters assert the main thread.
+     char thread[16]{};
+-    if (prctl(PR_GET_NAME, thread) != 0 || std::strcmp(thread, "UnityMain") != 0) return;
++    if (prctl(PR_GET_NAME, thread) != 0 || (std::strcmp(thread, "UnityMain") != 0 && std::strncmp(thread, "Unity Main", 10) != 0)) return;
+     static int64_t nextCheckNs = 0;
+     timespec now{};
+     clock_gettime(CLOCK_MONOTONIC, &now);
+diff --git a/android-runtime/game_patches.h b/android-runtime/game_patches.h
+index c30caac..79e5434 100644
+--- a/android-runtime/game_patches.h
++++ b/android-runtime/game_patches.h
+@@ -14,4 +14,6 @@ void apply_game_patches();
+ // on UnityMain, at most once a second, and re-applies if the game lowers the limit again.
+ void apply_unity_quality();
+ 
++void apply_quality();
++
+ } // namespace refract::runtime
+diff --git a/android-runtime/quality.cpp b/android-runtime/quality.cpp
+new file mode 100644
+index 0000000..7fc1106
+--- /dev/null
++++ b/android-runtime/quality.cpp
+@@ -0,0 +1,210 @@
++#include "game_patches.h"
++#if defined(__ANDROID__)
++#include "pose_client.h"
++#include <android/log.h>
++#include <dlfcn.h>
++#include <link.h>
++#include <sys/prctl.h>
++#include <time.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++namespace refract::runtime {
++namespace {
++constexpr int kLevels=7;
++struct Knob{
++const char* name;
++const char* kind;
++bool real;
++float cap[kLevels];
++float lowest;
++void* get=nullptr;
++void* set=nullptr;
++float original=0,last=0;
++bool held=false;
++};
++Knob settings[]{
++{"globalTextureMipmapLimit","System.Int32",false,{0,0,1,1,2,2,3},-1},
++{"masterTextureLimit","System.Int32",false,{0,0,1,1,2,2,3},-1},
++{"antiAliasing","System.Int32",false,{8,2,0,0,0,0,0},0},
++{"anisotropicFiltering","UnityEngine.AnisotropicFiltering",false,{2,1,1,0,0,0,0},0},
++{"shadows","UnityEngine.ShadowQuality",false,{2,2,1,0,0,0,0},0},
++{"shadowDistance","System.Single",true,{1e9f,40,25,15,10,10,10},-1},
++{"shadowCascades","System.Int32",false,{4,2,1,1,1,1,1},1},
++{"lodBias","System.Single",true,{1e9f,1,0.8f,0.7f,0.5f,0.4f,0.3f},-1},
++{"pixelLightCount","System.Int32",false,{99,4,2,1,1,1,1},-1},
++};
++Knob fields[]{
++{"m_RenderScale","",true,{1,1,1,1,1,1,1},-1},
++{"m_MSAA","",false,{8,2,1,1,1,1,1},-1},
++{"m_ShadowDistance","",true,{1e9f,40,25,15,10,8,6},-1},
++{"m_MainLightShadowmapResolution","",false,{8192,2048,1024,512,512,256,256},-1},
++{"m_AdditionalLightsShadowmapResolution","",false,{8192,2048,1024,512,512,256,256},-1},
++{"m_AdditionalLightsPerObjectLimit","",false,{8,4,2,1,1,1,1},-1},
++};
++void* library=nullptr;
++template<class T>T entry(const char* n){return reinterpret_cast<T>(dlsym(library,n));}
++bool find_library(){
++static int tries=0;
++if(library)return true;
++if(tries>=120)return false;
++tries++;
++std::string path;
++dl_iterate_phdr([](dl_phdr_info* i,size_t,void* out){
++const char* n=i->dlpi_name?std::strrchr(i->dlpi_name,'/'):nullptr;
++if(!n||std::strcmp(n+1,"libil2cpp.so"))return 0;
++*static_cast<std::string*>(out)=i->dlpi_name;
++return 1;
++},&path);
++if(!path.empty())library=dlopen(path.c_str(),RTLD_NOW|RTLD_NOLOAD);
++return library!=nullptr;
++}
++void log(const char* n,float from,float to){__android_log_print(ANDROID_LOG_INFO,"apkvr","game setting %s: %g to %g",n,from,to);}
++float target(Knob& k,float now,float cap,bool texture){
++if(!k.held||std::fabs(now-k.last)>1e-3f)k.original=now;
++k.held=true;
++return texture?std::max(k.original,cap):std::min(k.original,cap);
++}
++void apply_settings(int level){
++using Resolve=void*(*)(const char*);
++static bool ready=false;
++if(!ready){
++ready=true;
++auto resolve=entry<Resolve>("il2cpp_resolve_icall");
++if(resolve)for(auto& k:settings){
++std::string base="UnityEngine.QualitySettings::";
++k.get=resolve((base+"get_"+k.name+"()").c_str());
++k.set=resolve((base+"set_"+k.name+"("+k.kind+")").c_str());
++}
++if(settings[0].set)settings[1].set=nullptr;
++}
++static int before=0;
++for(auto& k:settings){
++if(!k.set)continue;
++bool texture=&k<settings+2;
++float cap=k.cap[level];
++if(!k.get){
++if(level!=before&&level&&k.lowest>=0&&cap<=k.lowest){
++reinterpret_cast<void(*)(int)>(k.set)((int)cap);
++log(k.name,-1,cap);
++}
++continue;
++}
++float now=k.real?reinterpret_cast<float(*)()>(k.get)():(float)reinterpret_cast<int(*)()>(k.get)();
++if(!level&&!k.held)continue;
++float want=target(k,now,level?cap:texture?0:1e9f,texture);
++if(std::fabs(want-now)>1e-3f){
++if(k.real)reinterpret_cast<void(*)(float)>(k.set)(want);
++else reinterpret_cast<void(*)(int)>(k.set)((int)want);
++log(k.name,now,want);
++}
++k.last=want;
++}
++before=level;
++}
++void* pipeline(){
++struct Assembly;struct Image;struct Class;struct Method;
++static const Method* method=nullptr;
++static int tries=0;
++if(!method){
++if(tries>=30)return nullptr;
++tries++;
++auto domain=entry<void*(*)()>("il2cpp_domain_get");
++auto list=entry<const Assembly**(*)(void*,size_t*)>("il2cpp_domain_get_assemblies");
++auto image=entry<const Image*(*)(const Assembly*)>("il2cpp_assembly_get_image");
++auto name=entry<const char*(*)(const Image*)>("il2cpp_image_get_name");
++auto type=entry<Class*(*)(const Image*,const char*,const char*)>("il2cpp_class_from_name");
++auto find=entry<const Method*(*)(Class*,const char*,int)>("il2cpp_class_get_method_from_name");
++if(!domain||!list||!image||!name||!type||!find)return nullptr;
++size_t n=0;
++auto all=list(domain(),&n);
++for(size_t i=0;i<n&&!method;i++){
++auto* m=image(all[i]);
++const char* s=m?name(m):nullptr;
++if(!s||std::strncmp(s,"Unity.RenderPipelines.Universal.Runtime",39))continue;
++if(auto* c=type(m,"UnityEngine.Rendering.Universal","UniversalRenderPipeline"))method=find(c,"get_asset",0);
++}
++if(!method)return nullptr;
++}
++auto invoke=entry<void*(*)(const Method*,void*,void**,void**)>("il2cpp_runtime_invoke");
++void* error=nullptr;
++void* asset=invoke?invoke(method,nullptr,nullptr,&error):nullptr;
++return error?nullptr:asset;
++}
++bool apply_pipeline(int level,float scale){
++void* asset=pipeline();
++if(!asset)return false;
++auto type=entry<void*(*)(void*)>("il2cpp_object_get_class");
++auto field=entry<void*(*)(void*,const char*)>("il2cpp_class_get_field_from_name");
++auto read=entry<void(*)(void*,void*,void*)>("il2cpp_field_get_value");
++auto write=entry<void(*)(void*,void*,void*)>("il2cpp_field_set_value");
++if(!type||!field||!read||!write)return false;
++static void* known=nullptr;
++if(known!=asset){
++known=asset;
++for(auto& k:fields)k.held=false;
++}
++void* c=type(asset);
++for(auto& k:fields){
++void* f=field(c,k.name);
++if(!f)continue;
++union{int32_t i;float f;}v{};
++read(asset,f,&v);
++float now=k.real?v.f:(float)v.i,want;
++if(&k==fields){
++if(!k.held||std::fabs(now-k.last)>1e-3f)k.original=now;
++k.held=true;
++want=std::max(0.1f,k.original*scale);
++}else{
++if(!level&&!k.held)continue;
++want=target(k,now,level?k.cap[level]:1e9f,false);
++}
++if(std::fabs(want-now)>1e-3f){
++if(k.real)v.f=want;else v.i=(int32_t)want;
++write(asset,f,&v);
++log(k.name,now,want);
++}
++k.last=want;
++}
++return true;
++}
++void apply_scale(float scale){
++static float last=1;
++if(std::fabs(last-scale)<1e-3f)return;
++last=scale;
++auto resolve=entry<void*(*)(const char*)>("il2cpp_resolve_icall");
++auto set=resolve?reinterpret_cast<void(*)(float)>(resolve("UnityEngine.XR.XRSettings::set_eyeTextureResolutionScale(System.Single)")):nullptr;
++if(!set)return;
++set(scale);
++log("eyeTextureResolutionScale",-1,scale);
++}
++}
++void apply_quality(){
++char thread[16]{};
++if(prctl(PR_GET_NAME,thread)!=0||(std::strcmp(thread,"UnityMain")&&std::strncmp(thread,"Unity Main",10)))return;
++static int64_t next=0;
++static uint32_t before=0;
++static bool used=false;
++timespec t{};
++clock_gettime(CLOCK_MONOTONIC,&t);
++int64_t now=(int64_t)t.tv_sec*1000000000+t.tv_nsec;
++if(now<next)return;
++next=now+500000000;
++uint32_t word=pose_client().latest_pose_frame().reserved_v5;
++if(!(word&0xff))return;
++int level=std::clamp((int)(word&0xff)-1,0,kLevels-1);
++float scale=std::clamp((float)(word>>8&0xff)/100,0.2f,2.0f);
++if(!used&&!level&&std::fabs(scale-1)<1e-3f)return;
++if(!find_library())return;
++used=true;
++if(word!=before)__android_log_print(ANDROID_LOG_INFO,"apkvr","graphics level %d, resolution %d%%",level,(int)(scale*100+0.5f));
++before=word;
++apply_settings(level);
++if(!apply_pipeline(level,scale))apply_scale(scale);
++}
++}
++#else
++namespace refract::runtime {void apply_quality(){}}
++#endif
+diff --git a/android-runtime/session.cpp b/android-runtime/session.cpp
+index e06eb7c..3b6040e 100644
+--- a/android-runtime/session.cpp
++++ b/android-runtime/session.cpp
+@@ -2465,6 +2465,7 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
+ {
+     log_call("xrPollEvent");
+     refract::runtime::apply_unity_quality();
++    refract::runtime::apply_quality();
+     if (!is_valid_instance(instance)) {
+         return XR_ERROR_HANDLE_INVALID;
+     }
+@@ -3170,6 +3171,7 @@ XrResult XRAPI_CALL xrSyncActions_impl(XrSession session, const XrActionsSyncInf
+ {
+     log_call("xrSyncActions");
+     refract::runtime::apply_unity_quality();
++    refract::runtime::apply_quality();
+     if (!is_valid_session(session)) {
+         return XR_ERROR_HANDLE_INVALID;
+     }
+diff --git a/android-runtime/vulkan_backend.cpp b/android-runtime/vulkan_backend.cpp
+index 4b94b9c..f8b889a 100644
+--- a/android-runtime/vulkan_backend.cpp
++++ b/android-runtime/vulkan_backend.cpp
+@@ -27,16 +27,16 @@ VkPhysicalDevice VulkanBackend::choose_device(VkInstance instance) {
+     if (vkEnumeratePhysicalDevices(instance, &count, nullptr) != VK_SUCCESS) return VK_NULL_HANDLE;
+     std::vector<VkPhysicalDevice> devices(count);
+     if (vkEnumeratePhysicalDevices(instance, &count, devices.data()) != VK_SUCCESS) return VK_NULL_HANDLE;
+-    VkPhysicalDevice fallback = VK_NULL_HANDLE;
++    VkPhysicalDevice discrete = VK_NULL_HANDLE, fallback = VK_NULL_HANDLE, software = VK_NULL_HANDLE;
+     for (auto device : devices) {
+         VkPhysicalDeviceProperties props{};
+         vkGetPhysicalDeviceProperties(device, &props);
+-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
++        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) { if (!software) software = device; continue; }
+         if (props.vendorID == 0x10de) return device;
+-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+-            props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) fallback = device;
++        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !discrete) discrete = device;
++        if (!fallback) fallback = device;
+     }
+-    return fallback;
++    return discrete ? discrete : fallback ? fallback : software;
+ }
+ uint32_t VulkanBackend::memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
+     VkPhysicalDeviceMemoryProperties props{};
+diff --git a/native/java/src/android/hardware/input/InputManager.java b/native/java/src/android/hardware/input/InputManager.java
+new file mode 100644
+index 0000000..b920731
+--- /dev/null
++++ b/native/java/src/android/hardware/input/InputManager.java
+@@ -0,0 +1,9 @@
++package android.hardware.input;
++
++import android.view.InputDevice;
++
++public final class InputManager {
++    public InputManager() {}
++    public InputDevice getInputDevice(int id) { return InputDevice.getDevice(id); }
++    public int[] getInputDeviceIds() { return InputDevice.getDeviceIds(); }
++}
+diff --git a/native/java/src/android/os/Environment.java b/native/java/src/android/os/Environment.java
+index 5f3f1f7..4bdcc06 100644
+--- a/native/java/src/android/os/Environment.java
++++ b/native/java/src/android/os/Environment.java
+@@ -55,6 +55,6 @@ public class Environment {
+     public static boolean isExternalStorageEmulated(File path) { return true; }
+     public static boolean isExternalStorageLegacy() { return true; }
+     public static boolean isExternalStorageLegacy(File path) { return true; }
+-    public static boolean isExternalStorageManager() { return false; }
+-    public static boolean isExternalStorageManager(File path) { return false; }
++    public static boolean isExternalStorageManager() { return true; }
++    public static boolean isExternalStorageManager(File path) { return true; }
+ }
+diff --git a/native/java/src/android/view/InputDevice.java b/native/java/src/android/view/InputDevice.java
+index 465bd68..ffbf3a2 100644
+--- a/native/java/src/android/view/InputDevice.java
++++ b/native/java/src/android/view/InputDevice.java
+@@ -1,14 +1,29 @@
+ package android.view;
+ 
+-/** No Android input devices: controllers reach games through OpenXR/VrApi (the stub returned null ids). */
+ public final class InputDevice {
++    static final InputDevice KEYBOARD = new InputDevice();
++    private final android.os.Vibrator vibrator = new android.os.Vibrator() {};
++
+     private InputDevice() {}
+ 
+     public static int[] getDeviceIds() {
+-        return new int[0];
++        return new int[] { KeyCharacterMap.VIRTUAL_KEYBOARD };
+     }
+ 
+     public static InputDevice getDevice(int id) {
+-        return null;
++        return id == KeyCharacterMap.VIRTUAL_KEYBOARD ? KEYBOARD : null;
+     }
++
++    public int getId() { return KeyCharacterMap.VIRTUAL_KEYBOARD; }
++    public String getName() { return "Virtual"; }
++    public String getDescriptor() { return "a718a782d34bc767f4689c232d64d527998ea7fd"; }
++    public boolean isVirtual() { return true; }
++    public boolean isEnabled() { return true; }
++    public int getSources() { return 0x301; }
++    public boolean supportsSource(int source) { return (0x301 & source) == source; }
++    public int getKeyboardType() { return 2; }
++    public java.util.List getMotionRanges() { return new java.util.ArrayList(); }
++    public KeyCharacterMap getKeyCharacterMap() { return new KeyCharacterMap(); }
++    public boolean[] hasKeys(int... keys) { return new boolean[keys.length]; }
++    public android.os.Vibrator getVibrator() { return vibrator; }
+ }
+diff --git a/native/java/src/refract/app/SystemServices.java b/native/java/src/refract/app/SystemServices.java
+index 9c92555..0ddec8b 100644
+--- a/native/java/src/refract/app/SystemServices.java
++++ b/native/java/src/refract/app/SystemServices.java
+@@ -29,6 +29,7 @@ final class SystemServices {
+             case Context.CAMERA_SERVICE -> new android.hardware.camera2.CameraManager();
+             case Context.WIFI_SERVICE -> new android.net.wifi.WifiManager();
+             case Context.BIOMETRIC_SERVICE -> new android.hardware.biometrics.BiometricManager();
++            case Context.INPUT_SERVICE -> new android.hardware.input.InputManager();
+             default -> null;
+         };
+     }
+@@ -57,6 +58,7 @@ final class SystemServices {
+             case "android.hardware.camera2.CameraManager" -> Context.CAMERA_SERVICE;
+             case "android.net.wifi.WifiManager" -> Context.WIFI_SERVICE;
+             case "android.hardware.biometrics.BiometricManager" -> Context.BIOMETRIC_SERVICE;
++            case "android.hardware.input.InputManager" -> Context.INPUT_SERVICE;
+             default -> null;
+         };
+     }
+diff --git a/native/src/host_runtime.cpp b/native/src/host_runtime.cpp
+index 4a8bde1..55d5c1f 100644
+--- a/native/src/host_runtime.cpp
++++ b/native/src/host_runtime.cpp
+@@ -267,7 +267,7 @@ int H_run() {
+     {
+         // The service thread must be up before any adoption.
+         std::unique_lock lock(g_svc_mu);
+-        g_svc_cv.wait_for(lock, std::chrono::seconds(5), [] { return g_service_running; });
++        g_svc_cv.wait_for(lock, std::chrono::milliseconds(100), [] { return g_service_running; });
+     }
+     const AppConfig& app = App();
+     std::wstring jdk = FindJdk();

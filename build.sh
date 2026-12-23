@@ -1,0 +1,34 @@
+#!/bin/sh
+set -e
+cd "$(dirname "$0")"
+: "${IMGUI:?path to Dear ImGui}" "${VULKAN:?path to Vulkan-Headers}"
+CXX="x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -static -s -ffile-prefix-map=$IMGUI=imgui"
+mkdir -p build
+x86_64-w64-mingw32-windres -I src src/apkvr.rc build/apkvr.o
+$CXX -DD3DCompile=readyShader -I"$IMGUI" -I"$IMGUI/backends" -c "$IMGUI"/backends/imgui_impl_dx11.cpp -o build/dx11.o
+$CXX -municode -mwindows -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -I"$IMGUI" -I"$IMGUI/backends" -I"$VULKAN/include" src/main.cpp src/play.cpp src/screen.cpp src/input.cpp src/hardware.cpp src/glass.cpp src/ready.cpp src/engine.cpp src/android.cpp src/apk.cpp "$IMGUI"/imgui.cpp "$IMGUI"/imgui_draw.cpp "$IMGUI"/imgui_tables.cpp "$IMGUI"/imgui_widgets.cpp build/dx11.o "$IMGUI"/backends/imgui_impl_win32.cpp build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz
+: "${REFRACT:?path to an unpacked Refract 1.0.2 win64 release}" "${PARTS:?folder with refract-android.jar, prepare.jar, driver.jar, libopenxr_runtime.so, libvrapiimpl.so, libvulkan.so and samples}"
+rm -rf build/pack
+P=build/pack/core
+mkdir -p $P/build-native/java $P/convert $P/runtime $P/licences
+cp -r "$REFRACT"/build-native/refract_native.exe "$REFRACT"/build-native/*.dll "$REFRACT"/build-native/guest $P/build-native/
+E=$P/build-native/refract_native.exe
+O=$((0x565483))
+[ "$(od -An -tx1 -j $O -N 8 $E | tr -d ' \n')" = 00f2052a01000000 ] || { echo "error: this is not the refract_native.exe from Refract 1.0.2"; exit 1; }
+printf '\000\341\365\005\000\000\000\000' | dd of=$E bs=1 seek=$O conv=notrunc 2>/dev/null
+cp "$PARTS/refract-android.jar" $P/build-native/java/
+cp "$PARTS/libvulkan.so" $P/build-native/guest/lib64/libvulkan.so
+cp -r "$REFRACT/build-windows-gpu-layer" "$REFRACT/jdk" $P/
+rm -f $P/jdk/bin/javac.exe $P/jdk/bin/keytool.exe $P/jdk/bin/k*.exe $P/jdk/bin/serialver.exe
+cp "$REFRACT"/tools/dex2jar/lib/*.jar "$REFRACT/native/java/tools/lib/asm-9.8.jar" "$PARTS/prepare.jar" "$PARTS/driver.jar" $P/convert/
+cp "$PARTS/libopenxr_runtime.so" "$PARTS/libvrapiimpl.so" "$REFRACT/build-android-runtime-windows-arm64-v8a/systemdriver/package/lib/arm64-v8a/librefract_driver.so" "$REFRACT/build-platform-sdk/package/lib/arm64-v8a/librefract_ovrplatform.so" $P/runtime/
+cp LICENSE $P/LICENSE
+cp licences/* $P/licences/
+cp "$REFRACT/tools/dex2jar/lib/open-source-license.txt" $P/licences/dex2jar.txt
+cp "$REFRACT/prebuilts/digitalis/NOTICE" $P/licences/digitalis.txt
+mkdir -p build/pack/samples
+cp "$PARTS"/samples/* build/pack/samples/
+rm -f build/core.zip
+(cd build/pack && zip -qr9 ../core.zip samples core)
+cat build/app.exe build/core.zip > apkvr.exe
+ls -l apkvr.exe
