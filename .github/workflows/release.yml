@@ -1,0 +1,47 @@
+name: release
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'parts/**', 'shaders/**', 'build.sh', 'source.*', '.github/workflows/release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        run: |
+          if ls source.* >/dev/null 2>&1; then
+          cat source.* | tar xJ
+          rm source.*
+          git config user.name ScratchyGH
+          git config user.email ScratchyGH@users.noreply.github.com
+          git add -A
+          git commit -m "Update source"
+          git push
+          fi
+      - name: build
+        if: hashFiles('build.sh') != ''
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq g++-mingw-w64-x86-64-posix libz-mingw-w64-dev zip
+          mkdir /tmp/w
+          git clone -q https://github.com/ocornut/imgui /tmp/w/imgui
+          git -C /tmp/w/imgui checkout -q db0f2470f8291462873028dd98e0563fc04b6734
+          git clone -q https://github.com/KhronosGroup/Vulkan-Headers /tmp/w/vulkan
+          git -C /tmp/w/vulkan checkout -q b32b336a4e540ca06c830c48deee337b6f5bca20
+          curl -sSL -o /tmp/w/refract.zip https://github.com/MIXIDtheSilly/Refract/releases/download/v1.0.2/Refract-1.0.2-win64.zip
+          echo "196229a244c1f3c3e5ab0b97ca8a176f348772fa97b4917d19cbe39481bcb380  /tmp/w/refract.zip" | sha256sum -c
+          unzip -q /tmp/w/refract.zip -d /tmp/w
+          IMGUI=/tmp/w/imgui VULKAN=/tmp/w/vulkan REFRACT=/tmp/w/Refract-1.0.2-win64 PARTS=$PWD/parts sh build.sh
+          git archive --format=zip -o apkvr-source.zip HEAD
+      - name: publish
+        if: hashFiles('apkvr.exe') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(cat version)
+          printf 'Runs Quest VR games from their .apk on Windows 10 or 11 (64-bit).\n\n`apkvr.exe` is the app, `apkvr-source.zip` is its source (GPL-3.0).\n' > /tmp/notes
+          gh release create "$V" apkvr.exe apkvr-source.zip --target main --title "ApkVR ${V#v}" --notes-file /tmp/notes || gh release upload "$V" apkvr.exe apkvr-source.zip --clobber
