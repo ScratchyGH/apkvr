@@ -11,6 +11,7 @@ static int64_t lastTime;
 static std::atomic<int64_t> rumbleEnd[2];
 static std::atomic<float> rumblePower[2];
 static Mover mover;
+static Reach clicks[2],grabs[2];
 static bool down(int key){return GetAsyncKeyState(key)&0x8000;}
 typedef DWORD(WINAPI* PadGet)(DWORD,XINPUT_STATE*);
 typedef DWORD(WINAPI* PadSet)(DWORD,XINPUT_VIBRATION*);
@@ -74,15 +75,39 @@ else ducked=c;
 wasShift=shift;
 wasC=c;
 move.step=key(VK_MENU);
+move.slow=key(VK_CONTROL);
 Stick right{(float)(key(VK_RIGHT)-key(VK_LEFT)),(float)(key(VK_UP)-key(VK_DOWN))};
-in.trigger[!controls.swap]=controls.captured&&key(VK_LBUTTON);
-in.trigger[controls.swap]=controls.captured&&key(VK_RBUTTON);
-in.squeeze[1]=key('E');
-in.squeeze[0]=key('Q');
+static bool going,wasB,wasT;
+static float spin;
+bool b=key('B'),around=key('T');
+if(b&&!wasB)going=!going;
+if(key('W')||key('S'))going=going&&b;
+if(going)move.y=1;
+if(around&&!wasT)spin=3.1415927f;
+wasB=b;
+wasT=around;
+float part=std::min(spin,dt*17);
+spin-=part;
+yaw=std::remainder(yaw+part,6.2831853f);
+bool click[2],grab[2]{key('Q'),key('E')};
+click[!controls.swap]=controls.captured&&key(VK_LBUTTON);
+click[controls.swap]=controls.captured&&key(VK_RBUTTON);
+float stretch[2]{};
+for(int i=0;i<2;i++){
+float a=clicks[i].update(click[i],true,dt),c=grabs[i].update(grab[i],false,dt);
+if(!controls.clickReach){
+in.trigger[i]=click[i];
+in.squeeze[i]=grab[i];
+continue;
+}
+stretch[i]=std::max(a,c);
+in.trigger[i]=clicks[i].press;
+in.squeeze[i]=grabs[i].press;
+}
 auto button=[&](bool on,int hand,uint32_t bit){if(on)in.buttons[hand]|=bit;};
-XINPUT_STATE state{};
-if(focus&&pad(state)){
-auto& g=state.Gamepad;
+XINPUT_STATE gamepad{};
+if(focus&&pad(gamepad)){
+auto& g=gamepad.Gamepad;
 float x=axis(g.sThumbLX),y=axis(g.sThumbLY);
 if(x||y){move.x=x;move.y=y;}
 dx+=axis(g.sThumbRX)*dt*2.6f*controls.padSpeed;
@@ -132,18 +157,30 @@ move.yaw=yaw;
 MoveOutput out=mover.update(move,hand,dt);
 body=body+out.walk;
 in.head={turn(yaw,pitch),body};
-if(ducked)in.head.p.y-=0.65f;
+static float low;
+low+=((ducked?0.65f:0)-low)*(1-std::exp(-dt*14));
+in.head.p.y-=low;
 Quat look=in.head.q,level=turn(yaw);
 for(int i=0;i<2;i++){
 Quat frame=out.driven[i]?level:look;
 Vec position=in.head.p+rotate(frame,out.hand[i]);
+if(stretch[i]>0){
+Vec far0=in.head.p+rotate(look,{i?0.035f:-0.035f,-0.03f,-std::min(1.05f,0.8f*controls.reach/0.95f)});
+position=mix(position,far0,stretch[i]);
+}
 Vec target=in.head.p+rotate(look,{0,0,-3});
+if(out.lookAim){
+Vec ahead=rotate(look,{0,0,-1});
+float away=ahead.y<-0.05f?in.head.p.y/-ahead.y*std::hypot(ahead.x,ahead.z):7.0f;
+target=in.head.p+rotate(level,{0,0,-std::clamp(away,0.8f,7.0f)});
+target.y=0;
+}
 if(out.floorAim){
 Vec ahead=rotate(level,{move.x,0,-move.y});
 target=in.head.p+ahead*(2.2f/std::max(0.1f,length(ahead)));
 target.y=0;
 }
-Quat point=out.driven[i]&&!out.floorAim?level:facing(target-position);
+Quat point=out.driven[i]&&!out.floorAim&&!out.lookAim&&stretch[i]<0.3f?level:facing(target-position);
 in.aim[i]={point,position};
 in.grip[i]={point*turn(0,-0.6f),position};
 if(dt>0){

@@ -1,3 +1,4 @@
+#include "store.h"
 #include "engine.h"
 #include "hardware.h"
 #include "glass.h"
@@ -17,7 +18,7 @@ struct WireHand{uint8_t bytes[1048];};
 struct WireFrame{
 uint32_t magic;
 uint16_t version,type;
-uint64_t sequence,time;
+uint64_t frameNumber,time;
 WirePose head,grip[2];
 uint32_t reserved;
 WireInput input[2];
@@ -56,8 +57,8 @@ static std::atomic<bool> linked{false};
 static Child engine;
 static std::mutex engineLock;
 static WirePose wire(const Pose& p){return {p.p.x,p.p.y,p.p.z,p.q.x,p.q.y,p.q.z,p.q.w};}
-static bool sendAll(SOCKET s,const void* data,int n){
-for(auto* p=(const char*)data;n>0;){
+static bool sendAll(SOCKET s,const void* saves,int n){
+for(auto* p=(const char*)saves;n>0;){
 int k=send(s,p,n,0);
 if(k<=0)return false;
 p+=k;
@@ -65,8 +66,8 @@ n-=k;
 }
 return true;
 }
-static bool receiveAll(SOCKET s,void* data,size_t n){
-for(auto* p=(char*)data;n>0;){
+static bool receiveAll(SOCKET s,void* saves,size_t n){
+for(auto* p=(char*)saves;n>0;){
 int k=recv(s,p,(int)std::min<size_t>(n,1<<24),0);
 if(k<=0)return false;
 p+=k;
@@ -86,7 +87,7 @@ if(bind(s,(sockaddr*)&a,sizeof(a))||listen(s,8)){closesocket(s);return INVALID_S
 return s;
 }
 static void samplePoses(){
-static uint64_t sequence;
+static uint64_t frameNumber;
 timeBeginPeriod(1);
 Quat last;
 Vec place{0,controls.height,0};
@@ -100,7 +101,7 @@ WireFrame f{};
 f.magic=0x54434652;
 f.version=6;
 f.type=1;
-f.sequence=++sequence;
+f.frameNumber=++frameNumber;
 f.time=(uint64_t)t;
 f.head=wire(in.head);
 f.headFlags=f.originFlags=15;
@@ -149,9 +150,9 @@ WireFrame f;
 std::lock_guard<std::mutex> g(poseLock);
 f=pose;
 }
-if(f.sequence!=sent&&f.magic){
+if(f.frameNumber!=sent&&f.magic){
 if(!sendAll(s,&f,sizeof(f)))break;
-sent=f.sequence;
+sent=f.frameNumber;
 }
 fd_set r;
 FD_ZERO(&r);
@@ -185,17 +186,17 @@ int space=8<<20;
 setsockopt(s,SOL_SOCKET,SO_RCVBUF,(char*)&space,sizeof(space));
 FrameHeader h;
 FrameView v;
-std::vector<uint8_t> data;
+std::vector<uint8_t> saves;
 int refused=0;
-while(receiveAll(s,&h,sizeof(h))&&h.magic==0x49585241&&h.payload<=512u<<20){
+while(receiveAll(s,&h,sizeof(h))&&h.magic==0x49585241&&h.frameBytes<=512u<<20){
 v={};
 if(h.version!=1&&!receiveAll(s,&v,sizeof(v)))break;
-data.resize((size_t)h.payload);
-if(!receiveAll(s,data.data(),data.size()))break;
-bool good=acceptFrame(h,v,data);
+saves.resize((size_t)h.frameBytes);
+if(!receiveAll(s,saves.data(),saves.size()))break;
+bool good=acceptFrame(h,v,saves);
 linked=true;
 if(!good&&refused++<3)fprintf(stderr,"screen: refused frame type %u, %ux%u\n",h.version,h.width,h.height);
-uint64_t reply=good?h.sequence:UINT64_MAX;
+uint64_t reply=good?h.frameNumber:UINT64_MAX;
 if(!sendAll(s,&reply,sizeof(reply))||!good)break;
 }
 closesocket(s);
@@ -400,9 +401,9 @@ if(GetForegroundWindow()==h)SetForegroundWindow(window);
 static bool startEngine(bool compatible){
 std::lock_guard<std::mutex> g(engineLock);
 auto set=[](const wchar_t* k,const std::wstring& v){SetEnvironmentVariableW(k,v.empty()?nullptr:v.c_str());};
-fs::path c=core(),app=home()/L"apps"/path8(package),obb=home()/L"obb"/path8(package),data=home()/L"data";
+fs::path c=core(),app=home()/L"apps"/path8(package),obb=home()/L"obb"/path8(package),saves=home()/L"data";
 std::error_code ec;
-fs::create_directories(data,ec);
+fs::create_directories(saves,ec);
 set(L"REFRACT_JAVA_HOME",(c/L"jdk").wstring());
 set(L"REFRACT_CPU",L"digitalis");
 set(L"REFRACT_JVM_OPTS",L"-XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -XX:+UseSerialGC -XX:TieredStopAtLevel=1");
@@ -411,7 +412,7 @@ set(L"JAVA_TOOL_OPTIONS",L"");
 set(L"_JAVA_OPTIONS",L"");
 auto q=[](const fs::path& p){return L"\""+p.wstring()+L"\"";};
 fs::path exe=c/L"build-native"/L"refract_native.exe";
-std::wstring command=q(exe)+L" --sysroot "+q(android())+L" --data "+q(data)+L" --app "+q(app);
+std::wstring command=q(exe)+L" --sysroot "+q(android())+L" --data "+q(saves)+L" --app "+q(app);
 auto& quality=qualities[level];
 launched=level.load();
 drops=0;
@@ -419,9 +420,17 @@ eyeHeight=std::max(240,baseHeight*quality.scale/100)&~7;
 eyeWidth=(eyeHeight*16/9)&~7;
 if(level)command+=L" --prop debug.refract.apkvr_limits="+std::to_wstring(quality.texture)+L","+std::to_wstring(quality.filter)+L","+std::to_wstring(quality.samples);
 command+=L" --prop debug.refract.hfov="+std::to_wstring(std::clamp(setting(L"fov",100),70,120));
+bool listed=loadGame(package,L"store")=="free";
+if(listed)command+=L" --prop debug.refract.platform.owned."+wide(package)+L"=1";
+if(fs::path libs=app/L"lib"/L"arm64";fs::exists(libs/L"libarm32.so",ec)){
+std::ofstream f(libs/L"apkvr.props",std::ios::binary|std::ios::trunc);
+f<<"debug.refract.host_addr=127.0.0.1\ndebug.refract.runtime_name=Oculus\ndebug.refract.hfov="<<std::clamp(setting(L"fov",100),70,120)<<"\n";
+if(listed)f<<"debug.refract.platform.owned."<<package<<"=1\n";
+fs::create_directories(saves/L"user"/L"0"/path8(package)/L"code_cache",ec);
+}
 if(fs::exists(obb,ec))command+=L" --mount \"/sdcard/Android/obb/"+wide(package)+L"="+obb.wstring()+L"\"";
 engine=start(command,exe.parent_path(),logFile(package));
-return engine.process;
+return engine.running;
 }
 static std::string after(const std::string& s,const std::string& mark){
 size_t p=s.find(mark);
@@ -433,11 +442,11 @@ struct Ending{std::string text;bool fixable=false,memory=false;};
 static Ending explain(DWORD code,int64_t seconds){
 std::string log=readLog(logFile(package));
 auto has=[&](const char* s){return log.find(s)!=std::string::npos;};
-if(has("entitlement check for ")&&has("not in the owned list")&&seconds<180)return {label+" asks Meta whether you own it. apkvr has no Meta sign-in and doesn't skip that check, so the game closed itself."};
+if(has("entitlement check for ")&&has("not in the owned list")&&seconds<180)return {label+" asks Meta whether you own it, and it isn't listed as a free game on the Meta store, so it closed itself."};
 if(shownFrames&&!code)return {};
 bool memory=has("out of graphics memory")||has("OUT_OF_DEVICE_MEMORY")||has("OUT_OF_HOST_MEMORY")||has("OutOfMemoryError")||has("bad_alloc")||has("Could not allocate memory")||has("DEVICE_LOST");
 if(memory)return {label+" ran out of memory, even with the lowest graphics.",true,true};
-if(!shownFrames&&has("libEGL.so!eglGetDisplay"))return {label+" only draws with OpenGL. apkvr runs games that use Vulkan."};
+if(!shownFrames&&has("libEGL.so!eglGetDisplay"))return {label+" uses OpenGL and did not show a picture. Update your graphics driver, then try again."};
 if(!shownFrames&&has(".obb")&&!fs::exists(home()/L"obb"/path8(package)))return {label+" is missing its data. Add the .obb file together with the .apk."};
 std::string e=after(log,"Fatal signal ");
 if(e.empty())e=after(log,"FATAL EXCEPTION");
@@ -453,12 +462,13 @@ static void announce(const std::string& head){
 fprintf(stderr,"graphics: %s, %s\n",head.c_str(),describe(level).c_str());
 }
 int playGame(const std::string& id){
+if(banned())return 1;
 package=id;
 label=loadGame(id,L"name");
 if(label.empty())label=id;
-fs::path result=logFile(id);
-result.replace_extension(L".result");
-auto report=[&](const std::string& s){std::ofstream(result,std::ios::binary)<<s;};
+fs::path endNote=logFile(id);
+endNote.replace_extension(L".result");
+auto report=[&](const std::string& s){std::ofstream(endNote,std::ios::binary)<<s;};
 report("");
 WSADATA wsa;
 WSAStartup(MAKEWORD(2,2),&wsa);
@@ -484,6 +494,7 @@ controls.flip=setting(L"flip",0);
 controls.swap=setting(L"swap",0);
 controls.crouchToggle=setting(L"crouch",0);
 controls.sprintToggle=setting(L"sprint",0);
+controls.clickReach=setting(L"clickreach",1);
 waitForScreen=setting(L"vsync",0)?1:0;
 controls.mode=(int)moveFrom(loadGame(id,L"move").c_str());
 SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -579,7 +590,7 @@ return startEngine(compatible);
 std::string text;
 MSG msg{};
 while(msg.message!=WM_QUIT){
-HANDLE wait[]{frameReady,engine.process};
+HANDLE wait[]{frameReady,engine.running};
 bool moving=!shownFrames||hudMoving||controls.captured;
 DWORD got=MsgWaitForMultipleObjects(2,wait,FALSE,moving?(nowNs()<rested?(DWORD)((rested-nowNs())/1000000+1):8):200,QS_ALLINPUT);
 while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
@@ -600,7 +611,7 @@ continue;
 }
 if(got==WAIT_OBJECT_0+1){
 DWORD code=0;
-GetExitCodeProcess(engine.process,&code);
+GetExitCodeProcess(engine.running,&code);
 Ending end=explain(code,(nowNs()-begin)/1000000000);
 text=end.text;
 if(proving>=0){
@@ -658,7 +669,7 @@ lastCheck=t;
 double since=lastShown?std::max(gap,t-lastShown)/1e9:0;
 gap=0;
 int before=level,n=tuner.update((t-begin)/1e9,seen,since);
-if(n<0&&!crowded&&firstShown&&level<lowest&&(memoryLeft()<(500ull<<20)||videoFull(engine.process))){
+if(n<0&&!crowded&&firstShown&&level<lowest&&(memoryLeft()<(500ull<<20)||videoFull(engine.running))){
 crowded=true;
 n=std::min(lowest,level+2);
 tuner.restart(n);

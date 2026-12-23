@@ -27,7 +27,7 @@ uint32_t buttons[2]{};
 struct Controls{
 HWND window=nullptr;
 float sensitivity=1,reach=0.95f,padSpeed=1,height=1.6f,vibration=1;
-bool flip=false,swap=false,crouchToggle=false,sprintToggle=false;
+bool flip=false,swap=false,crouchToggle=false,sprintToggle=false,clickReach=true;
 std::atomic<bool> captured{false};
 std::atomic<long> mouseX{0},mouseY{0},wheel{0};
 std::atomic<int> mode{0};

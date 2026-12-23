@@ -9,14 +9,14 @@ Based on Refract: https://github.com/MIXIDtheSilly/Refract
 ## Use
 
 1. Open `apkvr.exe` and press **Download** once. It fetches Android 14 system files from Google (700 MB, 480 MB kept).
-2. Drop an `.apk` on it, with its `.obb` files if it has any. Folders and `.zip` files work too.
+2. Drop an `.apk` on it, with its `.obb` files if it has any. Folders, `.zip`, `.xapk`, `.apks` and `.apkm` files work too.
 3. Press **Play**, and the mouse goes to the game. `Esc` frees it, a click takes it back. The keys are on the Controls page.
 
 ## Folders
 
 **New folder** makes one. Drag a game onto a folder to move it, drag one game onto another to make a folder of both, and drag it onto the back arrow to take it out. The **Folder** button on a game does the same.
 
-**Test Apks** is there from the start with two entries. Arm Test is built in. Open Brush is a free painting app (Apache-2.0) that downloads from its own GitHub release, 294 MB.
+**Test Apks** is there from the start with three entries. Arm Test is built in. [QuakeQuest](https://github.com/DrBeef/QuakeQuest) (GPL-2.0) is Quake's free first episode in VR; it downloads from its own GitHub release, 11 MB, and runs as a 32-bit game. Open Brush is a free painting app (Apache-2.0) that downloads from its own GitHub release, 294 MB.
 
 ## Movement
 
@@ -30,7 +30,35 @@ apkvr reads the game's code names to find out how it moves, then drives the virt
 | Arm swinging | Pumps both arms with the grips held |
 | Room-scale | Walks the headset itself |
 
-Change it in the app or with `M` while playing.
+Change it in the app or with `M` while playing. `Shift` sprints, `Ctrl` walks slowly. To teleport, hold `W`, look at the spot and let go. `B` keeps walking by itself, `T` turns around.
+
+Left click sends the right arm to where you look and pulls its trigger, right click does the same with the left arm. `E` and `Q` reach out, grab and come back. Settings can turn the reaching off.
+
+## OpenGL games
+
+Games draw with Vulkan or OpenGL ES. For OpenGL games apkvr loads ANGLE, Google's OpenGL ES driver that runs on top of Vulkan, inside the game. Finished frames stay on the graphics card.
+
+## 32-bit games
+
+Games from the first Quest years are 32-bit. apkvr repacks them while adding them: each 32-bit library gets a small 64-bit stand-in that starts a translator inside the game. The translator is [arm32on64-lite](https://github.com/ScratchyGH/arm32on64-lite), a smaller and faster rework of the runtime of [arm32on64](https://github.com/kanggu12/arm32on64) (MIT) with Vulkan added; the packing is apkvr's own. OpenGL ES and Vulkan games both work. They need more processor time, and their floating panels are left out while a 3D scene is shown.
+
+## Games with a Meta account
+
+These get a **No purchases** tag. You play as a local guest, with no sign-in. The store answers every purchase with an error, so nothing can be bought.
+
+## Free games only
+
+When a game is added, apkvr looks up its package name in [MetaMetadata](https://github.com/threethan/MetaMetadata), a daily copy of the Meta store's listings on GitHub. That lookup sends nothing else.
+
+- Free on the store: it runs, and its question whether you own it is answered with yes.
+- Not on the store, like games from SideQuest or your own: it runs.
+- Costs money: apkvr removes it from its library and gives a strike. Your own files stay.
+
+Adding several paid games at once is one strike. The third one bans the PC. Strikes are tied to the PC's hardware ID. They are kept on a small server (`server/worker.js`, a Cloudflare Worker) and on the PC, in the games folder, in `%ProgramData%\ApkVR` and in the registry under `HKCU\Software\ApkVR`. Without internet a strike counts on the PC and reaches the server later.
+
+apkvr asks the server at every start. It sends a SHA-256 hash of the hardware ID and, for a strike, the package names of the paid games. The server looks up the price itself before it counts anything.
+
+The ban screen shows a code. Adding that code to `unban.txt` in this repository sets the PC back to no strikes. While the code is in the file, the server gives that PC no new strikes, so take it out again afterwards.
 
 ## Weak or missing graphics card
 
@@ -68,10 +96,9 @@ The game's ARM code runs directly in a Windows process and its graphics calls go
 
 - 64-bit Windows 10 or 11.
 - Lowering graphics does not help when the processor is the limit. apkvr notices and leaves the graphics alone.
-- Games must use Vulkan. OpenGL-only games do not run.
-- Games that ask Meta for proof of purchase or real Quest hardware close themselves. apkvr does not skip those checks.
+- Games that ask for proof of purchase and are not listed as free, or that ask for real Quest hardware, close themselves.
 - Arm movement is simulated input. Online games can treat it as cheating.
-- No hand tracking or passthrough.
+- Mixed-reality games open, with black where the camera picture would be.
 
 Everything is kept in `%LOCALAPPDATA%\apkvr`. Delete that folder to remove it.
 
@@ -84,7 +111,7 @@ Needs mingw-w64 with zlib, a JDK 27, the NDK and:
 - Refract's source at `ddef6e6` with `patches/refract.patch`
 - [dex2jar 2.4.38](https://github.com/ThexXTURBOXx/dex2jar/tree/2.4.38) with `patches/dex2jar.patch`
 
-`parts/` holds the files made from the patched sources: `libopenxr_runtime.so` and `libvrapiimpl.so` (Refract's `android-runtime` for arm64-v8a), `refract-android.jar` (Refract's `native/java`, then `java/Stubs.java`), `libvulkan.so` (`guest/build.sh`), `driver.jar` and `prepare.jar` (`java/Prepare.java`, Refract's `ShimBuilder.java` and the patched dex2jar class).
+`parts/` holds the files made from the patched sources: `libopenxr_runtime.so` and `libvrapiimpl.so` (Refract's `android-runtime` for arm64-v8a), `refract-android.jar` (Refract's `native/java` and `java/gl`, then `java/Stubs.java`), `libvulkan.so` (`guest/build.sh`), `gl/` (`guest/gl/build.sh` with the arm64 ANGLE libraries from Google's Android 14 emulator image), `runtime32/` (`libarm32.so`, `proxy`, `libvulkan.so` and `libGLES*.so` from arm32on64-lite, the other system libraries from the arm32on64 0.5.0 release with their debug symbols stripped, and Refract's `android-runtime`, `platform-sdk/native` and driver built for armeabi-v7a), `driver.jar` and `prepare.jar` (`java/Prepare.java`, Refract's `ShimBuilder.java` and the patched dex2jar class).
 
 `IMGUI=... VULKAN=... REFRACT=... PARTS=parts ./build.sh`
 

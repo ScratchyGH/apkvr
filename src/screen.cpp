@@ -40,7 +40,7 @@ Bridge slots[3];
 UINT width=0,height=0;
 DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;
 int next=0,latest=-1;
-bool pending=false;
+bool queued=false;
 };
 struct SharedPair{
 ComPtr<ID3D11Texture2D> eye[2];
@@ -285,7 +285,7 @@ p.time=nowNs();
 if(main)shownFrames++;
 SetEvent(frameReady);
 }
-bool acceptFrame(const FrameHeader& h,const FrameView& view,const std::vector<uint8_t>& payload){
+bool acceptFrame(const FrameHeader& h,const FrameView& view,const std::vector<uint8_t>& frameBytes){
 bool atlas=h.version==10,quads=h.version==4||h.version==5||h.version==7,gpu=atlas||h.version==3||h.version==5||h.version==6||h.version==7;
 if(h.version>7&&!atlas)return false;
 sharing=gpu;
@@ -297,27 +297,27 @@ Picture& p=quads?flat:scene;
 Relay& r=relay[quads];
 if(!gpu){
 uint64_t eye=(uint64_t)h.width*h.height*4;
-if(h.format!=1||!h.layers||payload.size()<eye*std::min(h.layers,2u)||!prepare(p,h.width,h.height,DXGI_FORMAT_R8G8B8A8_TYPELESS))return false;
-r.pending=false;
-for(UINT i=0;i<std::min(h.layers,2u);i++)context->UpdateSubresource(p.texture.Get(),i,nullptr,payload.data()+eye*i,h.width*4,0);
+if(h.format!=1||!h.layers||frameBytes.size()<eye*std::min(h.layers,2u)||!prepare(p,h.width,h.height,DXGI_FORMAT_R8G8B8A8_TYPELESS))return false;
+r.queued=false;
+for(UINT i=0;i<std::min(h.layers,2u);i++)context->UpdateSubresource(p.texture.Get(),i,nullptr,frameBytes.data()+eye*i,h.width*4,0);
 publish(p,!quads,aspect,nullptr,!quads);
 return true;
 }
 SharedFrame f;
-if(payload.size()<sizeof(f))return false;
-memcpy(&f,payload.data(),sizeof(f));
+if(frameBytes.size()<sizeof(f))return false;
+memcpy(&f,frameBytes.data(),sizeof(f));
 std::shared_ptr<Atlas> layout;
 if(atlas){
 layout=std::make_shared<Atlas>();
 layout->view=view;
 size_t at=sizeof(f);
-if(payload.size()<at+sizeof(AtlasHeader))return false;
-memcpy(&layout->header,payload.data()+at,sizeof(AtlasHeader));
+if(frameBytes.size()<at+sizeof(AtlasHeader))return false;
+memcpy(&layout->header,frameBytes.data()+at,sizeof(AtlasHeader));
 at+=sizeof(AtlasHeader);
 auto& a=layout->header;
-if(a.count>15||payload.size()!=at+a.count*sizeof(AtlasPanel)||a.width>h.width||a.height>h.height)return false;
+if(a.count>15||frameBytes.size()!=at+a.count*sizeof(AtlasPanel)||a.width>h.width||a.height>h.height)return false;
 layout->panels.resize(a.count);
-if(a.count)memcpy(layout->panels.data(),payload.data()+at,a.count*sizeof(AtlasPanel));
+if(a.count)memcpy(layout->panels.data(),frameBytes.data()+at,a.count*sizeof(AtlasPanel));
 for(auto& q:layout->panels)if(!finite(q.quad.pose,9)||(q.texture&~3u)||!q.width||!q.height||(uint64_t)q.x+q.width>h.width||(uint64_t)q.y+q.height>h.height)return false;
 aspect=aspectOf(view.views[0],a.height?(float)a.width/a.height:square);
 }
@@ -348,7 +348,7 @@ if(FAILED(state))return false;
 g.lock();
 if(!r.slots[slot].copy||r.slots[slot].copy.Get()!=b.copy.Get())return true;
 r.latest=slot;
-r.pending=true;
+r.queued=true;
 publish(p,false,aspect,layout,!quads);
 return true;
 }
@@ -406,7 +406,7 @@ if(!target)return;
 for(int k=0;k<2;k++){
 auto& r=relay[k];
 auto& p=k?flat:scene;
-if(!r.pending||r.latest<0||!p.texture)continue;
+if(!r.queued||r.latest<0||!p.texture)continue;
 auto& b=r.slots[r.latest];
 if(b.drawLock->AcquireSync(0,100)!=S_OK)continue;
 for(UINT i=0;i<2;i++){
@@ -414,7 +414,7 @@ D3D11_BOX box{i*r.width,0,0,(i+1)*r.width,r.height,1};
 context->CopySubresourceRegion(p.texture.Get(),i,0,0,0,b.draw.Get(),0,&box);
 }
 b.drawLock->ReleaseSync(0);
-r.pending=false;
+r.queued=false;
 }
 const float dark[]{22/255.f,22/255.f,24/255.f,1},black[]{0,0,0,1};
 bool stale=!scene.valid||nowNs()-scene.time>1000000000;

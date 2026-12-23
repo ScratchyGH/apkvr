@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "tune.h"
+#include "store.h"
 #include "glass.h"
 int playGame(const std::string& package);
 #include <algorithm>
@@ -33,10 +34,10 @@ static std::vector<std::string> shelves;
 static bool fresh,picking;
 static float workPart;
 static bool slowCard,refresh;
-static bool working,failed,offer,started,reload=true;
+static bool working,failed,offer,started,shut,reload=true;
 static const ImU32 black=IM_COL32(17,17,19,255),panel=IM_COL32(26,26,29,255),raised=IM_COL32(39,40,43,255),line=IM_COL32(54,55,59,255),silver=IM_COL32(146,147,149,255),musty=IM_COL32(176,175,168,255),white=IM_COL32(233,232,226,255),red=IM_COL32(214,108,96,255);
 static void wake(){PostMessageW(window,WM_APP,0,0);}
-static void progress(const std::string& label,float part){
+static void tell(const std::string& label,float part){
 static ULONGLONG last;
 {
 std::lock_guard<std::recursive_mutex> g(lock);
@@ -87,6 +88,7 @@ catch(const std::exception& e){o={true,e.what()};}
 say(o.failed?o.text:"",o.failed);
 {
 std::lock_guard<std::recursive_mutex> l(lock);
+shut=banned();
 playing.clear();
 forget();
 reload=true;
@@ -95,15 +97,37 @@ PostMessageW(window,WM_APP+3,0,0);
 wake();
 }).detach();
 }
+static void checkGames(){
+std::thread([]{
+bool was=banned();
+syncStrikes();
+if(banned()){
+std::lock_guard<std::recursive_mutex> g(lock);
+shut=true;
+}else if(was){
+std::lock_guard<std::recursive_mutex> g(lock);
+shut=false;
+notice="This PC is allowed again.";
+failed=false;
+reload=true;
+}else if(std::string s=checkLibrary();!s.empty()){
+say(s,true);
+std::lock_guard<std::recursive_mutex> g(lock);
+shut=banned();
+reload=true;
+}
+wake();
+}).detach();
+}
 static void install(){
 job([]{
-setup(progress);
+setup(tell);
 auto all=library();
 say(std::all_of(all.begin(),all.end(),[](auto& g){return g.offered;})?"Ready. Add a game, or open Test Apks and add one of those.":"Ready. Pick a game and press Play.",false);
 });
 }
 static void add(std::vector<fs::path> files,bool run=false){
-if(files.empty())return;
+if(files.empty()||shut)return;
 job([files,run]{
 std::vector<std::string> bad;
 std::string into;
@@ -111,7 +135,7 @@ std::string into;
 std::lock_guard<std::recursive_mutex> g(lock);
 into=inside;
 }
-auto done=importFiles(files,progress,bad);
+auto done=addGames(files,tell,bad);
 for(auto& p:done)if(!into.empty()&&loadGame(p,L"folder").empty())putInFolder(p,into);
 std::string text;
 for(auto& b:bad)text+=(text.empty()?"":"\n")+b;
@@ -122,6 +146,7 @@ refresh=true;
 page=0;
 }
 say(text,!text.empty());
+if(banned()){std::lock_guard<std::recursive_mutex> g(lock);shut=true;}
 if(run&&done.size()==1&&ready())for(auto& g:library())if(g.package==done[0])launch(g);
 });
 }
@@ -129,7 +154,7 @@ static std::vector<fs::path> choose(){
 std::vector<fs::path> out;
 IFileOpenDialog* d=nullptr;
 if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&d))))return out;
-COMDLG_FILTERSPEC f[]{{L"Quest games",L"*.apk;*.obb;*.zip"},{L"All files",L"*.*"}};
+COMDLG_FILTERSPEC f[]{{L"Quest games",L"*.apk;*.obb;*.zip;*.xapk;*.apks;*.apkm"},{L"All files",L"*.*"}};
 d->SetFileTypes(2,f);
 DWORD o=0;
 d->GetOptions(&o);
@@ -250,6 +275,16 @@ text(strong,{p.x+(size.x-t.x)/2,p.y+(size.y-t.y)/2},kind==1?black:white,shown);
 fade=old;
 return b;
 }
+static void badge(ImVec2 p,const std::string& s){
+ImVec2 t=measure(small,s);
+Look l=clear(12);
+l.edge=S(9);
+l.bend=S(12);
+l.shadow=S(5);
+l.tint={.05f,.05f,.056f,.62f};
+slab(p,{p.x+t.x+S(18),p.y+t.y+S(8)},l);
+text(small,{p.x+S(9),p.y+S(4)},white,s);
+}
 static void tile(const Game& g,ImVec2 p,float side,float edge=1){
 auto* d=ImGui::GetWindowDrawList();
 ImVec2 e{p.x+side,p.y+side};
@@ -308,16 +343,16 @@ y+=S(92);
 bool mine=playing==g.package;
 float bottom=p.y+h-S(20)-S(36);
 if(g.offered){
-bool far=g.bytes>(50<<20);
+bool far=g.bytes>(5<<20);
 if(button(far?"Download":"Add to library",{x,y},{inner,S(46)},1,!busy)){
 std::string id=g.package;
 job([id]{
-auto done=getSample(id,progress);
+auto done=getSample(id,tell);
 std::lock_guard<std::recursive_mutex> l(lock);
 jump=done;
 });
 }
-std::string note=far?size(g.bytes)+" from the Open Brush project on GitHub. A free painting app, good for checking the picture and the controls.":"Comes with ApkVR. A small floor to test arm movement on.";
+std::string note=(far?size(g.bytes)+". ":"")+sampleNote(g.package);
 text(small,{x,y+S(57)},musty,note,inner);
 }else if(mine){
 if(button("Stop",{x,y},{inner,S(46)}))stopGame();
@@ -325,7 +360,8 @@ if(!started)drops({x+S(8),y+S(65)},S(7),white);
 text(small,{x+(started?0:S(26)),y+S(57)},musty,started?"Running. Esc frees the mouse, a click takes it back.":"Opening the game window",inner);
 }else{
 if(button("Play",{x,y},{inner,S(46)},1,!busy&&!offer&&playing.empty()))launch(g);
-text(small,{x,y+S(57)},musty,offer?"Needs the one-time setup below first":"On this screen with mouse and keyboard",inner);
+text(small,{x,y+S(57)},musty,offer?"Needs the one-time setup below first":g.account?"Uses a Meta account. You play as a guest, and buying things in the game won't work.":"On this screen with mouse and keyboard",inner);
+if(g.account)y+=S(16);
 }
 y+=S(90);
 if(picking){
@@ -380,7 +416,7 @@ std::string why=g.found.empty()?"":!g.reason.empty()?(g.reason=="name"?"Guessed 
 text(small,{x,y+S(21)},musty,why,inner);
 y+=S(21)+std::max(S(18),measure(small,why,inner).y)+S(8);
 fade=old;
-static const char* hints[]{"W A S D pushes the thumbstick","Hands pull you along the ground","Hold W to hop forward","Arms pump while you hold W","W A S D walks your real body"};
+static const char* hints[]{"W A S D pushes the thumbstick","Hands pull you along the ground","Hold W to aim, let go to jump there","Arms pump while you hold W","W A S D walks your real body"};
 int chosen=(int)moveFrom(g.move.c_str());
 float row=S(44),head=Motion::spring("move head",chosen*row,520,30),tail=Motion::spring("move tail",chosen*row,240,24);
 Look l=clear(15);
@@ -647,6 +683,7 @@ fade=old*room*(mine?.25f:g&&g->offered?.62f:1);
 if(g)tile(*g,{cx-half,cy-half},half*2,.8f+.5f*hot);
 else folderTile(it.id.substr(1),{cx-half,cy-half},half*2,near?1.6f:hot);
 fade=old*room;
+if(g&&g->account)badge({x+S(7),y+side-S(31)},"No purchases");
 ImVec2 name{x,y+side+S(16)};
 if(!g&&naming==it.id.substr(1))field(strong,name,side);
 else text(strong,name,blend(musty,white,.45f+.55f*hot),fit(strong,g?g->name:it.id.substr(1),side));
@@ -699,7 +736,7 @@ text(body,{(a.x+b.x-n.x)/2,y+S(36)},musty,s);
 return pressed;
 }
 static void controls(ImVec2 p,float w,float h,float top){
-static const char* rows[][3]{{"W A S D","Left stick","Move, in whichever way the game moves"},{"Mouse","Right stick","Look around and aim both hands"},{"Left click","RT","Right trigger"},{"Right click","LT","Left trigger"},{"E","RB","Right grip"},{"Q","LB","Left grip"},{"Space","A","Jump. In arm movement, hold it with W to climb a wall"},{"Shift","Left stick click","Sprint"},{"F","B","B button"},{"Z","X","X button"},{"X","Y","Y button"},{"Tab","Start","Menu button"},{"Arrow keys","D-pad","Right thumbstick, usually snap turn"},{"Hold 1 or 2","","Move only the left or right hand with the mouse"},{"Mouse wheel","","Push your hands out or pull them in"},{"Alt + W A S D","","Step around without using the game's movement"},{"C","","Crouch"},{"R","","Reset hands and view"},{"M","","Change movement type while playing"},{"F5, F6","","Lower or raise the graphics"},{"F11","","Fullscreen"},{"Esc","","Free the mouse. Click the game to go back in"}};
+static const char* rows[][3]{{"W A S D","Left stick","Move, in whichever way the game moves"},{"Mouse","Right stick","Look around and aim both hands"},{"Left click","RT","Right arm reaches to where you look and pulls the trigger"},{"Right click","LT","Left arm reaches to where you look and pulls the trigger"},{"E","RB","Right arm reaches out, grabs and comes back"},{"Q","LB","Left arm reaches out, grabs and comes back"},{"Space","A","Jump. In arm movement, hold it with W to climb a wall"},{"Shift","Left stick click","Sprint"},{"Ctrl","","Walk slowly"},{"B","","Keep walking by itself. B, W or S stops it"},{"T","","Turn around"},{"F","B","B button"},{"Z","X","X button"},{"X","Y","Y button"},{"Tab","Start","Menu button"},{"Arrow keys","D-pad","Right thumbstick, usually snap turn"},{"Hold 1 or 2","","Move only the left or right hand with the mouse"},{"Mouse wheel","","Push your hands out or pull them in"},{"Alt + W A S D","","Step around without using the game's movement"},{"C","","Crouch"},{"R","","Reset hands and view"},{"M","","Change movement type while playing"},{"F5, F6","","Lower or raise the graphics"},{"F11","","Fullscreen"},{"Esc","","Free the mouse. Click the game to go back in"}};
 float step=S(31),tall=S(74)+step*std::size(rows);
 Page view("controls",p,w,h,top+tall+S(24));
 float x=view.o.x+S(24),y=view.o.y+top-S(6),e=view.o.x+w-S(24);
@@ -773,6 +810,7 @@ static const std::vector<Group> all{
 {"Gamepad look speed","How fast the right stick turns the view",L"pad",100,{{"50%",50},{"75%",75},{"100%",100},{"150%",150},{"200%",200}}},
 {"Flip up and down","Moving up looks down",L"flip",0,toggle},
 {"Swap mouse buttons","Left click pulls the left trigger",L"swap",0,toggle},
+{"Arms reach when you click","Clicks and grabs move your arm to where you look",L"clickreach",1,toggle},
 {"Sprint key","Shift",L"sprint",0,{{"Hold",0},{"Toggle",1}}},
 {"Crouch key","C",L"crouch",0,{{"Hold",0},{"Toggle",1}}},
 {"Gamepad vibration","When the game shakes a controller",L"vibration",100,{{"Off",0},{"Weak",45},{"Full",100}}}}},
@@ -887,6 +925,24 @@ ImVec2 mouse=ImGui::IsMousePosValid()?ImVec2(io.MousePos.x/W-.5f,io.MousePos.y/H
 Scenery s{art(oldArt),art(shownArt),flow,Motion::glide("art",1,5),Motion::glide("look x",mouse.x,3.5f),Motion::glide("look y",mouse.y,3.5f),1};
 drawScenery(ImGui::GetWindowDrawList(),io.DisplaySize,s);
 behindHere();
+if(shut){
+float cw=S(560),ch=S(300);
+ImVec2 a{(W-cw)/2,(H-ch)/2};
+slab(a,{a.x+cw,a.y+ch},clear(28));
+behindHere();
+float x=a.x+S(30),y0=a.y+S(28),in=cw-S(60);
+text(title,{x,y0},white,"This PC is banned from ApkVR");
+text(body,{x,y0+S(48)},musty,"Paid games from the Meta store were added three times. ApkVR only runs free games.",in);
+text(body,{x,y0+S(104)},musty,"If this is a mistake, send this code to the developer:",in);
+text(title,{x,y0+S(132)},white,deviceCode());
+if(button("Copy code",{x,a.y+ch-S(66)},{S(150),S(42)},1))ImGui::SetClipboardText(deviceCode().c_str());
+if(button("Check again",{x+S(162),a.y+ch-S(66)},{S(150),S(42)}))checkGames();
+if(button("Close",{x+S(324),a.y+ch-S(66)},{S(120),S(42)}))PostMessageW(window,WM_CLOSE,0,0);
+ImGui::End();
+if(!ImGui::IsMouseDown(0))pressed.clear();
+if(Motion::moving)busyFrames=std::max(busyFrames,2);
+return;
+}
 Game* now=nullptr;
 for(auto& q:games)if(q.package==selected)now=&q;
 float open=Motion::glide("side",page==0&&now?1:0,10),pw=(S(332)+M)*open,at=Motion::glide("page",page,11);
@@ -1151,11 +1207,12 @@ for(auto t:{D3D_DRIVER_TYPE_HARDWARE,D3D_DRIVER_TYPE_WARP})if(SUCCEEDED(D3D11Cre
 std::thread shelfReader([]{
 auto list=library();
 auto names=folders();
-bool missing=!ready();
+bool missing=!ready(),stopped=banned();
 std::lock_guard<std::recursive_mutex> g(lock);
 games=std::move(list);
 shelves=std::move(names);
 offer=missing;
+shut=stopped;
 settle();
 wantIcons();
 });
@@ -1212,7 +1269,8 @@ resizeH=r.bottom;
 render();
 {std::ofstream f(home()/L"logs"/L"start.txt");f<<"window "<<seen<<", fonts "<<fontsAt<<", graphics card "<<cardAt<<", glass "<<glassAt<<", first picture "<<sinceStart()<<" ms after opening\n";}
 if(elevated())say("ApkVR is running as administrator, so Windows blocks dropping files on it. Use Add APK, or reopen it normally.",false);
-if(!files.empty())add(files,true);
+if(!files.empty()&&!shut)add(files,true);
+checkGames();
 MSG msg{};
 while(msg.message!=WM_QUIT){
 if(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);continue;}

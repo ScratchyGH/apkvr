@@ -214,10 +214,10 @@ z.read(*e,[&](const char* p,size_t n){f.write(p,(std::streamsize)n);return (bool
 f.close();
 if(!f)throw std::runtime_error("The disk is full or not writable.");
 }
-void buildAndroid(const fs::path& image,const fs::path& target,const Progress& progress){
+void unpackAndroid(const fs::path& image,const fs::path& target,const Tell& tell){
 Volume system(image,systemOffset(image));
 int done=0;
-auto tick=[&]{progress("Setting up Android files",std::min(1.0f,++done/1700.0f));};
+auto tick=[&]{tell("Setting up Android files",std::min(1.0f,++done/1700.0f));};
 if(copyTree(system,"/system/lib64",target/L"system"/L"lib64",".so",tick)<100)broken();
 for(const char* d:{"etc/security","fonts"})copyTree(system,std::string("/system/")+d,target/L"system"/path8(d),"",tick);
 for(const char* f:{"system/etc/fonts.xml","system/framework/framework-res.apk","system/framework/framework.jar","system/build.prop"})if(auto n=system.find(f))write(system,*n,target/path8(f));

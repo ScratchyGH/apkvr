@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "store.h"
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -20,7 +21,7 @@ template<class T>static T lazy(const wchar_t* dll,const char* name){return (T)(v
 #define BCryptFinishHash lazy<decltype(&BCryptFinishHash)>(L"bcrypt.dll","BCryptFinishHash")
 #define BCryptHashData lazy<decltype(&BCryptHashData)>(L"bcrypt.dll","BCryptHashData")
 #define BCryptOpenAlgorithmProvider lazy<decltype(&BCryptOpenAlgorithmProvider)>(L"bcrypt.dll","BCryptOpenAlgorithmProvider")
-static const char* coreVersion="refract-1.0.2-5";
+static const char* coreVersion="refract-1.0.2-10";
 static const wchar_t* imageUrl=L"/android/repository/sys-img/android/arm64-v8a-34_r04.zip";
 static const char* imageHash="d9f2011131919abe952814e041f16f317242c3fa";
 static const uint64_t imageSize=705115396;
@@ -69,10 +70,10 @@ wchar_t v[2048]{};
 GetPrivateProfileStringW(part,key,L"",v,2048,file.c_str());
 return cache[id]=v;
 }
-static void writeIni(const fs::path& file,const wchar_t* part,const wchar_t* key,const wchar_t* value){
-WritePrivateProfileStringW(part,key,value,file.c_str());
+static void writeIni(const fs::path& file,const wchar_t* part,const wchar_t* key,const wchar_t* chosen){
+WritePrivateProfileStringW(part,key,chosen,file.c_str());
 std::lock_guard<std::mutex> g(cacheLock);
-cache[file.wstring()+L"|"+key]=value;
+cache[file.wstring()+L"|"+key]=chosen;
 }
 int setting(const wchar_t* key,int fallback){
 std::wstring v=readIni(settingsFile(),L"apkvr",key);
@@ -127,7 +128,7 @@ bool ready(){
 std::error_code ec;
 return fs::exists(android()/L"ready",ec);
 }
-static void extract(Zip& zip,const std::vector<const Entry*>& list,const fs::path& target,size_t cut,const std::string& label,const Progress& progress){
+static void extract(Zip& zip,const std::vector<const Entry*>& list,const fs::path& target,size_t cut,const std::string& label,const Tell& tell){
 uint64_t total=1,done=0;
 for(auto* e:list)total+=e->size;
 for(auto* e:list){
@@ -141,14 +142,14 @@ if(!f)throw std::runtime_error("Could not write "+utf8(out)+". Check free space 
 zip.read(*e,[&](const char* p,size_t n){
 f.write(p,(std::streamsize)n);
 done+=n;
-progress(label,(float)done/total);
+tell(label,(float)done/total);
 return (bool)f;
 });
 f.close();
 if(!f)throw std::runtime_error("Disk full or not writable.");
 }
 }
-static void unpackCore(const Progress& progress){
+static void unpackCore(const Tell& tell){
 if(coreReady())return;
 std::error_code ec;
 for(auto& old:fs::directory_iterator(home(),ec)){
@@ -159,7 +160,7 @@ Zip zip(self());
 std::vector<const Entry*> list;
 for(auto& e:zip.entries)if(e.name.rfind("core/",0)==0)list.push_back(&e);
 if(list.empty())throw std::runtime_error("apkvr.exe is incomplete. Download it again.");
-extract(zip,list,core(),5,"Unpacking the engine",progress);
+extract(zip,list,core(),5,"Unpacking the engine",tell);
 std::ofstream(core()/L"ready")<<coreVersion;
 }
 static std::string digest(const fs::path& file,const wchar_t* kind=L"SHA1",int length=20){
@@ -180,43 +181,43 @@ char t[3];
 for(int i=0;i<length;i++){snprintf(t,3,"%02x",out[i]);s+=t;}
 return s;
 }
-static bool fetch(const wchar_t* host,const wchar_t* url,uint64_t total,const char* what,const fs::path& target,uint64_t have,const Progress& progress){
-HINTERNET session=WinHttpOpen(L"apkvr",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),connection=session?WinHttpConnect(session,host,INTERNET_DEFAULT_HTTPS_PORT,0):nullptr,request=connection?WinHttpOpenRequest(connection,L"GET",url,nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE):nullptr;
+static bool fetch(const wchar_t* host,const wchar_t* url,uint64_t total,const char* what,const fs::path& target,uint64_t have,const Tell& tell){
+HINTERNET web=WinHttpOpen(L"apkvr",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0),line=web?WinHttpConnect(web,host,INTERNET_DEFAULT_HTTPS_PORT,0):nullptr,ask=line?WinHttpOpenRequest(line,L"GET",url,nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE):nullptr;
 std::wstring range=L"Range: bytes="+std::to_wstring(have)+L"-";
-DWORD status=0,size=4;
-bool ok=request&&WinHttpSendRequest(request,have?range.c_str():nullptr,have?(DWORD)-1:0,nullptr,0,0,0)&&WinHttpReceiveResponse(request,nullptr)&&WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr)&&(status==200||status==206);
+DWORD answer=0,size=4;
+bool ok=ask&&WinHttpSendRequest(ask,have?range.c_str():nullptr,have?(DWORD)-1:0,nullptr,0,0,0)&&WinHttpReceiveResponse(ask,nullptr)&&WinHttpQueryHeaders(ask,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&answer,&size,nullptr)&&(answer==200||answer==206);
 if(ok){
-if(status==200)have=0;
+if(answer==200)have=0;
 std::ofstream f(target,std::ios::binary|(have?std::ios::app:std::ios::trunc));
 std::vector<char> b(1<<18);
 DWORD got=0;
-while((ok=WinHttpReadData(request,b.data(),(DWORD)b.size(),&got))&&got){
+while((ok=WinHttpReadData(ask,b.data(),(DWORD)b.size(),&got))&&got){
 f.write(b.data(),got);
 if(!f){ok=false;break;}
 have+=got;
 char label[128];
 snprintf(label,128,"Downloading %s, %d of %d MB",what,(int)(have>>20),(int)(total>>20));
-progress(label,(float)have/total);
+tell(label,(float)have/total);
 }
 }
-for(HINTERNET h:{request,connection,session})if(h)WinHttpCloseHandle(h);
+for(HINTERNET h:{ask,line,web})if(h)WinHttpCloseHandle(h);
 return ok&&have==total;
 }
-static bool fetchAll(const wchar_t* host,const wchar_t* url,uint64_t total,const char* what,const fs::path& target,const Progress& progress){
+static bool fetchAll(const wchar_t* host,const wchar_t* url,uint64_t total,const char* what,const fs::path& target,const Tell& tell){
 std::error_code ec;
 uint64_t have=fs::file_size(target,ec);
 if(ec)have=0;
 for(int i=0;have!=total&&i<5;i++){
 if(i)Sleep(2000);
 if(have>total){fs::remove(target,ec);have=0;}
-fetch(host,url,total,what,target,have,progress);
+fetch(host,url,total,what,target,have,tell);
 have=fs::file_size(target,ec);
 if(ec)have=0;
 }
 return have==total;
 }
-void setup(const Progress& progress){
-unpackCore(progress);
+void setup(const Tell& tell){
+unpackCore(tell);
 if(ready())return;
 std::error_code ec;
 fs::path zip=home()/L"android.zip",image=home()/L"system.img",stage=home()/L"android-incoming";
@@ -226,26 +227,33 @@ uint64_t have=fs::file_size(zip,ec);
 if(ec)have=0;
 auto space=fs::space(home(),ec);
 if(!ec&&space.available+have<3000ull<<20)throw std::runtime_error("Setup needs 3 GB of free space on this drive. Most of it is freed again afterwards.");
-if(!fetchAll(L"dl.google.com",imageUrl,imageSize,"Android files from Google",zip,progress))throw std::runtime_error("The download stopped. Check your connection and try again. It continues where it left off.");
-progress("Checking the download",1);
+if(!fetchAll(L"dl.google.com",imageUrl,imageSize,"Android files from Google",zip,tell))throw std::runtime_error("The download stopped. Check your connection and try again. It continues where it left off.");
+tell("Checking the download",1);
 if(digest(zip)!=imageHash){fs::remove(zip,ec);throw std::runtime_error("The download was damaged. Try again.");}
 {
 Zip z(zip);
 const Entry* e=nullptr;
 for(auto& x:z.entries)if(x.name.ends_with("/system.img"))e=&x;
 if(!e)throw std::runtime_error("The download was damaged. Try again.");
-extract(z,{e},home(),e->name.size()-10,"Unpacking Android files",progress);
+extract(z,{e},home(),e->name.size()-10,"Unpacking Android files",tell);
 }
 fs::create_directories(stage);
-buildAndroid(image,stage,progress);
+unpackAndroid(image,stage,tell);
 fs::remove_all(android(),ec);
 fs::rename(stage,android());
 std::ofstream(android()/L"ready")<<imageHash;
 fs::remove(image,ec);
 fs::remove(zip,ec);
 }
-struct Sample{const char *package,*name,*version,*engine,*move,*reason;long long size;};
-static const Sample samples[]{{"com.Icosa.OpenBrush","Open Brush","2.32.56","Unity","sticks","moveSpeed",308957292},{"dev.deadbyte.armtest","Arm Test","1.0","","arms","",2352766}};
+struct Sample{const char *package,*name,*version,*engine,*move,*reason;long long size;const wchar_t* link;const char *hash,*note;int room;bool old;};
+static const Sample samples[]{
+{"com.Icosa.OpenBrush","Open Brush","2.32.56","Unity","sticks","moveSpeed",308957292,L"/icosa-foundation/open-brush/releases/download/2.32.56/OpenBrush_Quest_2.32.56.apk","0acc94032449e42a088a56222b2c36fbed0e33d2b878fdcb7fd2ed2987b846a6","From the Open Brush project on GitHub. A free painting app, good for checking the picture and the controls.",1200,false},
+{"com.drbeef.quakequest","QuakeQuest","1.4.1","","sticks","",11445639,L"/DrBeef/QuakeQuest/releases/download/v1.4.1/quakequest-1.4.1.apk","7dd912f1b5b37b30cc831379355c2858b6c16b3dc7f41d70d146c0b696269d70","From the QuakeQuest project on GitHub. Quake's free first episode in VR, running as a 32-bit game.",200,true},
+{"dev.deadbyte.armtest","Arm Test","1.0","","arms","",2352766,nullptr,"","Comes with ApkVR. A small floor to test arm movement on.",0,false}};
+const char* sampleNote(const std::string& package){
+for(auto& s:samples)if(package==s.package)return s.note;
+return "";
+}
 static const char* sampleFolder="Test Apks";
 static fs::path foldersFile(){return home()/L"folders.txt";}
 static std::mutex folderLock;
@@ -319,26 +327,29 @@ extract(zip,list,home()/L"samples",8,"",[](const std::string&,float){});
 }catch(const std::exception&){}
 return fs::exists(icon,ec)?icon:fs::path();
 }
-std::string getSample(const std::string& package,const Progress& progress){
+std::string getSample(const std::string& package,const Tell& tell){
 std::error_code ec;
 fs::path dir=home()/L"samples",file=dir/path8(package+".apk");
 fs::create_directories(dir,ec);
-if(package==samples[0].package){
+const Sample* pick=nullptr;
+for(auto& s:samples)if(package==s.package)pick=&s;
+if(!pick)throw std::runtime_error("Unknown test app.");
+if(pick->link){
 auto space=fs::space(home(),ec);
-if(!ec&&space.available<1200ull<<20)throw std::runtime_error("Open Brush needs 1.2 GB of free space on this drive.");
-if(!fetchAll(L"github.com",L"/icosa-foundation/open-brush/releases/download/2.32.56/OpenBrush_Quest_2.32.56.apk",samples[0].size,"Open Brush",file,progress))throw std::runtime_error("The download stopped. Check your connection and try again. It continues where it left off.");
-progress("Checking the download",1);
-if(digest(file,L"SHA256",32)!="0acc94032449e42a088a56222b2c36fbed0e33d2b878fdcb7fd2ed2987b846a6"){fs::remove(file,ec);throw std::runtime_error("The download was damaged. Try again.");}
+if(!ec&&space.available<(uint64_t)pick->room<<20)throw std::runtime_error(std::string(pick->name)+" needs "+std::to_string(pick->room)+" MB of free space on this drive.");
+if(!fetchAll(L"github.com",pick->link,pick->size,pick->name,file,tell))throw std::runtime_error("The download stopped. Check your connection and try again. It continues where it left off.");
+tell("Checking the download",1);
+if(digest(file,L"SHA256",32)!=pick->hash){fs::remove(file,ec);throw std::runtime_error("The download was damaged. Try again.");}
 }else{
 Zip zip(self());
 const Entry* e=zip.find("samples/ArmTest.apk");
 if(!e)throw std::runtime_error("apkvr.exe is incomplete. Download it again.");
 Entry one=*e;
 one.name=utf8(file.filename());
-extract(zip,{&one},dir,0,"Adding Arm Test",progress);
+extract(zip,{&one},dir,0,"Adding Arm Test",tell);
 }
 std::vector<std::string> bad;
-auto done=importFiles({file},progress,bad);
+auto done=addGames({file},tell,bad);
 fs::remove(file,ec);
 if(done.empty())throw std::runtime_error(bad.empty()?"The game could not be added.":bad[0]);
 return done[0];
@@ -367,6 +378,8 @@ if(g.move.empty())g.move="sticks";
 g.icon=home()/L"games"/path8(g.package+".img");
 if(!fs::exists(g.icon,e2))g.icon.clear();
 g.group=groupOf(g.package);
+g.account=fs::exists(g.folder/L"lib"/L"arm64"/L"libovrplatformloader.so",e2);
+g.old=fs::exists(g.folder/L"lib"/L"arm64"/L"libarm32.so",e2);
 out.push_back(std::move(g));
 }
 for(auto& s:samples){
@@ -391,15 +404,15 @@ static std::string low(std::string s){
 for(auto& c:s)c=(char)tolower((unsigned char)c);
 return s;
 }
-struct CopyState{const Progress* progress;std::string label;uint64_t done,total;};
+struct CopyState{const Tell* tell;std::string label;uint64_t done,total;};
 static DWORD CALLBACK copied(LARGE_INTEGER,LARGE_INTEGER now,LARGE_INTEGER,LARGE_INTEGER,DWORD,DWORD,HANDLE,HANDLE,LPVOID p){
 auto* s=(CopyState*)p;
-(*s->progress)(s->label,(float)(s->done+now.QuadPart)/std::max<uint64_t>(1,s->total));
+(*s->tell)(s->label,(float)(s->done+now.QuadPart)/std::max<uint64_t>(1,s->total));
 return PROGRESS_CONTINUE;
 }
-static void bring(const fs::path& from,const fs::path& target,CopyState& state){
+static void bring(const fs::path& from,const fs::path& target,CopyState& tally){
 if(CreateHardLinkW(target.c_str(),from.c_str(),nullptr))return;
-if(!CopyFileExW(from.c_str(),target.c_str(),copied,&state,nullptr,0))throw std::runtime_error(GetLastError()==ERROR_DISK_FULL?"The disk is full.":"Could not copy "+utf8(from.filename())+".");
+if(!CopyFileExW(from.c_str(),target.c_str(),copied,&tally,nullptr,0))throw std::runtime_error(GetLastError()==ERROR_DISK_FULL?"The disk is full.":"Could not copy "+utf8(from.filename())+".");
 }
 Child start(std::wstring command,const fs::path& folder,const fs::path& log,bool hidden){
 Child c;
@@ -410,42 +423,85 @@ s.cb=sizeof(s);
 s.dwFlags=STARTF_USESTDHANDLES|(hidden?STARTF_USESHOWWINDOW:0);
 s.wShowWindow=SW_HIDE;
 s.hStdOutput=s.hStdError=out;
+HANDLE none=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);
+s.hStdInput=none;
 PROCESS_INFORMATION p{};
 c.job=CreateJobObjectW(nullptr,nullptr);
 JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
 limit.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 SetInformationJobObject(c.job,JobObjectExtendedLimitInformation,&limit,sizeof(limit));
 bool ok=CreateProcessW(nullptr,command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,folder.c_str(),&s,&p);
-if(out!=INVALID_HANDLE_VALUE)CloseHandle(out);
+for(HANDLE h:{out,none})if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
 if(!ok){CloseHandle(c.job);return {};}
 AssignProcessToJobObject(c.job,p.hProcess);
 ResumeThread(p.hThread);
 CloseHandle(p.hThread);
-c.process=p.hProcess;
+c.running=p.hProcess;
 return c;
 }
 void finish(Child& c){
-if(!c.process)return;
+if(!c.running)return;
 TerminateJobObject(c.job,0);
-WaitForSingleObject(c.process,3000);
-CloseHandle(c.process);
+WaitForSingleObject(c.running,3000);
+CloseHandle(c.running);
 CloseHandle(c.job);
 c={};
 }
-static std::string importOne(const fs::path& apk,const std::vector<fs::path>& files,const Progress& progress){
-progress("Reading "+utf8(apk.filename()),0);
+static void put(const fs::path& from,const fs::path& to){
+if(!CopyFileW(from.c_str(),to.c_str(),FALSE))throw std::runtime_error(GetLastError()==ERROR_DISK_FULL?"The disk is full.":"Could not write "+utf8(to.filename())+". Close the game and try again.");
+}
+static void placeRuntime(const fs::path& libs,bool old){
+if(!old){
+for(auto& f:fs::directory_iterator(core()/L"runtime"))put(f.path(),libs/f.path().filename());
+return;
+}
+const std::string mark="libarm32g-";
+std::string proxy;
+{
+std::ifstream in(core()/L"runtime32"/L"proxy",std::ios::binary);
+proxy.assign(std::istreambuf_iterator<char>(in),{});
+}
+if(proxy.empty())throw std::runtime_error("The 32-bit part of the engine is missing. Download apkvr.exe again.");
+std::error_code gone;
+fs::remove(libs/L"libarm32g-libvulkan.so",gone);
+for(auto& f:fs::directory_iterator(core()/L"runtime32"))if(f.path().filename()!=L"proxy")put(f.path(),libs/f.path().filename());
+std::vector<std::string> names;
+for(auto& f:fs::directory_iterator(libs))if(std::string n=utf8(f.path().filename());n.starts_with(mark))names.push_back(n.substr(mark.size()));
+for(auto& n:names){
+if(n=="libvulkan.so")continue;
+std::ofstream f(libs/path8(n),std::ios::binary|std::ios::trunc);
+f<<proxy<<"\narm32on64 proxy for "<<n;
+if(!f)throw std::runtime_error("The disk is full or not writable.");
+}
+}
+static std::string addGame(const fs::path& apk,const std::vector<fs::path>& files,const std::vector<fs::path>& splits,const Tell& tell){
+tell("Reading "+utf8(apk.filename()),0);
 ApkInfo a=readApk(apk);
-if(a.old)throw std::runtime_error("This is a 32-bit build from the original Quest era. apkvr runs 64-bit games.");
-if(!a.arm)throw std::runtime_error("This APK has no 64-bit ARM code, so it is not a Quest game.");
+std::string abi="lib/arm64-v8a/";
+{
+std::vector<fs::path> parts{apk};
+parts.insert(parts.end(),splits.begin(),splits.end());
+int best=0;
+for(auto& p:parts){
+Zip zip(p);
+for(auto& e:zip.entries){
+int rank=e.name.starts_with("lib/arm64-v8a/")?3:e.name.starts_with("lib/armeabi-v7a/")?2:e.name.starts_with("lib/armeabi/")?1:0;
+if(rank>best){best=rank;abi=e.name.substr(0,e.name.find('/',4)+1);}
+}
+}
+if(!best)throw std::runtime_error("This APK has no ARM code, so it is not a Quest game.");
+a.old=best<3;
+for(auto& s:samples)if(s.old&&a.package==s.package&&!a.old){a.old=true;abi="lib/armeabi-v7a/";}
+}
 if(!a.properties.count("activity"))throw std::runtime_error("This APK has nothing to start. If it came in several parts, add the main one.");
-std::vector<std::pair<fs::path,std::string>> data;
+std::vector<std::pair<fs::path,std::string>> extras;
 std::set<std::string> seen;
 std::string id=low(a.package);
 for(auto& f:files){
 std::string name=utf8(f.filename()),n=low(name);
 bool own=low(utf8(f.parent_path().filename()))==id,obb=n.ends_with("."+id+".obb");
 if((!own&&!obb)||n.ends_with(".apk")||n.ends_with(".part")||!seen.insert(n).second)continue;
-data.push_back({f,name});
+extras.push_back({f,name});
 }
 fs::path folder=home()/L"apps"/path8(a.package),stage=home()/L"incoming",work=home()/L"incoming-work",store=home()/L"obb"/path8(a.package),libs=stage/L"lib"/L"arm64";
 std::error_code ec;
@@ -453,33 +509,47 @@ fs::remove_all(stage,ec);
 fs::remove_all(work,ec);
 fs::create_directories(libs);
 fs::create_directories(work);
-CopyState state{&progress,"Adding "+a.label,0,fs::file_size(apk)};
-for(auto& d:data)state.total+=fs::file_size(d.first);
-bring(apk,stage/L"base.apk",state);
-state.done+=fs::file_size(apk);
+CopyState tally{&tell,"Adding "+a.label,0,fs::file_size(apk)};
+for(auto& d:extras)tally.total+=fs::file_size(d.first);
+bring(apk,stage/L"base.apk",tally);
+tally.done+=fs::file_size(apk);
 std::vector<fs::path> dex;
 {
 Zip zip(apk);
 std::vector<const Entry*> native,code;
 for(auto& e:zip.entries){
-if(e.name.starts_with("lib/arm64-v8a/")&&e.name.ends_with(".so"))native.push_back(&e);
+if(!a.old&&e.name.starts_with(abi)&&e.name.ends_with(".so"))native.push_back(&e);
 if(e.name.starts_with("classes")&&e.name.ends_with(".dex"))code.push_back(&e);
 }
 std::sort(code.begin(),code.end(),[](auto* x,auto* y){return atoi(x->name.c_str()+7)<atoi(y->name.c_str()+7);});
-extract(zip,native,libs,14,"Adding "+a.label,progress);
-extract(zip,code,work,0,"Adding "+a.label,progress);
+extract(zip,native,libs,abi.size(),"Adding "+a.label,tell);
+extract(zip,code,work,0,"Adding "+a.label,tell);
 for(auto* e:code)dex.push_back(work/path8(e->name));
 }
-for(auto& f:fs::directory_iterator(core()/L"runtime"))fs::copy_file(f.path(),libs/f.path().filename(),fs::copy_options::overwrite_existing);
+{
+std::vector<fs::path> parts=splits;
+if(a.old)parts.push_back(apk);
+for(auto& p:parts){
+Zip zip(p);
+std::vector<const Entry*> list;
+for(auto& e:zip.entries)if(e.name.starts_with(abi)&&e.name.ends_with(".so"))list.push_back(&e);
+fs::path raw=work/L"libs";
+fs::create_directories(raw);
+extract(zip,list,raw,abi.size(),"Adding "+a.label,tell);
+for(auto& f:fs::directory_iterator(raw))fs::rename(f.path(),libs/path8((a.old?"libarm32g-":"")+utf8(f.path().filename())));
+}
+fs::remove_all(work/L"libs",ec);
+}
+placeRuntime(libs,a.old);
 std::vector<fs::path> made;
 for(auto& f:fs::directory_iterator(libs))made.push_back(f.path());
 for(auto& f:made){
 std::string n=utf8(f.filename());
-if(!n.starts_with("lib")||!n.ends_with(".so"))continue;
+if(!n.starts_with("lib")||!n.ends_with(".so")||n.starts_with("libarm32"))continue;
 fs::path to=libs/path8(n.substr(3,n.size()-6));
 if(!CreateHardLinkW(to.c_str(),f.c_str(),nullptr))fs::copy_file(f,to,fs::copy_options::skip_existing,ec);
 }
-progress("Converting "+a.label+" for this PC",0.5f);
+tell("Converting "+a.label+" for this PC",0.5f);
 auto q=[](const fs::path& p){return L" \""+p.wstring()+L"\"";};
 fs::path c=core(),log=home()/L"logs"/path8(a.package+".install.log");
 std::wstring command=q(c/L"jdk"/L"bin"/L"java.exe").substr(1)+L" -XX:+UseSerialGC"+L" \"-Drefract.shim="+(c/L"build-native"/L"java"/L"refract-android.jar").wstring()+L"\" -cp \""+(c/L"convert"/L"prepare.jar").wstring()+L";"+(c/L"convert").wstring()+L"\\*\" Prepare"+q(work)+q(stage/L"classes.jar")+q(c/L"convert"/L"driver.jar");
@@ -487,10 +557,10 @@ for(auto& d:dex)command+=q(d);
 SetEnvironmentVariableW(L"JAVA_TOOL_OPTIONS",nullptr);
 SetEnvironmentVariableW(L"_JAVA_OPTIONS",nullptr);
 Child java=start(command,work,log);
-if(!java.process)throw std::runtime_error("The converter could not start. Your antivirus may have blocked it.");
-WaitForSingleObject(java.process,INFINITE);
+if(!java.running)throw std::runtime_error("The converter could not start. Your antivirus may have blocked it.");
+WaitForSingleObject(java.running,INFINITE);
 DWORD code=1;
-GetExitCodeProcess(java.process,&code);
+GetExitCodeProcess(java.running,&code);
 finish(java);
 fs::remove_all(work,ec);
 if(code||!fs::exists(stage/L"classes.jar",ec)){fs::remove_all(stage,ec);throw std::runtime_error("Its Android code could not be converted. Details are in logs\\"+a.package+".install.log.");}
@@ -504,13 +574,13 @@ f<<"package="<<a.package<<"\nlabel="<<label<<"\nversionCode="<<a.code<<"\nversio
 for(auto& [k,v]:a.properties)f<<k<<"="<<v<<"\n";
 if(!f)throw std::runtime_error("The disk is full or not writable.");
 }
-if(!data.empty()){
+if(!extras.empty()){
 fs::create_directories(store);
-for(auto& d:data){
+for(auto& d:extras){
 fs::path to=store/path8(d.second);
 fs::remove(to,ec);
-bring(d.first,to,state);
-state.done+=fs::file_size(d.first);
+bring(d.first,to,tally);
+tally.done+=fs::file_size(d.first);
 }
 }
 fs::remove_all(folder,ec);
@@ -533,16 +603,50 @@ if(!chosen)saveGame(a.package,L"move",moveKey(a.move));
 for(auto& s:samples)if(a.package==s.package&&loadGame(a.package,L"played").empty())saveGame(a.package,L"move",s.move);
 return a.package;
 }
-std::vector<std::string> importFiles(const std::vector<fs::path>& picked,const Progress& progress,std::vector<std::string>& problems){
-unpackCore(progress);
+static const char* blocked="This PC is banned from ApkVR for adding paid games.";
+static std::string warn(const std::vector<std::string>& paid,const std::string& games){
+if(paid.empty())return "";
+int n=addStrike(games);
+std::string s;
+for(auto& p:paid)s+=(s.empty()?"":"\n")+p;
+s+=n>=3?"\nStrike 3 of 3. This PC is now banned from ApkVR.":"\nStrike "+std::to_string(n)+" of 3. At 3, this PC is banned from ApkVR.";
+return s;
+}
+static bool isSample(const std::string& package){
+for(auto& s:samples)if(package==s.package)return true;
+return false;
+}
+static bool allowed(const std::string& package,std::string& price){
+if(isSample(package)||!loadGame(package,L"store").empty())return true;
+Price p=storePrice(package,price);
+if(p==Price::free)saveGame(package,L"store","free");
+if(p==Price::absent)saveGame(package,L"store","absent");
+return p!=Price::paid;
+}
+std::string checkLibrary(){
+std::vector<std::string> paid;
+std::string games;
+if(banned())return "";
+for(auto& g:library()){
+std::string price;
+if(g.offered||allowed(g.package,price))continue;
+removeGame(g);
+games+=(games.empty()?"":",")+g.package;
+paid.push_back(g.name+" costs "+price+" on the Meta store, so ApkVR removed it.");
+}
+return warn(paid,games);
+}
+std::vector<std::string> addGames(const std::vector<fs::path>& picked,const Tell& tell,std::vector<std::string>& gripes){
+if(banned()){gripes.push_back(blocked);return {};}
+unpackCore(tell);
 std::vector<fs::path> files,apks;
-std::vector<fs::path> temporary;
+std::vector<fs::path> unzipped;
 std::set<fs::path> seen;
 auto note=[&](const fs::path& f){
 if(!seen.insert(f).second)return;
 files.push_back(f);
 std::string n=low(utf8(f.filename()));
-if(n.ends_with(".apk")&&n.rfind("split_",0)!=0)apks.push_back(f);
+if(n.ends_with(".apk"))apks.push_back(f);
 };
 auto walk=[&](const fs::path& root){
 std::error_code ec;
@@ -557,18 +661,18 @@ for(auto& p:picked)try{
 std::error_code ec;
 std::string n=low(utf8(p.filename()));
 if(fs::is_directory(p,ec))walk(p);
-else if(n.ends_with(".zip")){
+else if(n.ends_with(".zip")||n.ends_with(".xapk")||n.ends_with(".apks")||n.ends_with(".apkm")){
 Zip zip(p);
 bool any=false;
 std::vector<const Entry*> list;
 for(auto& e:zip.entries){list.push_back(&e);any|=low(e.name).ends_with(".apk");}
 if(!any)throw std::runtime_error("There is no APK inside.");
-fs::path out=home()/(L"unzip-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(temporary.size()));
-temporary.push_back(out);
-extract(zip,list,out,0,"Unzipping "+utf8(p.filename()),progress);
+fs::path out=home()/(L"unzip-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(unzipped.size()));
+unzipped.push_back(out);
+extract(zip,list,out,0,"Unzipping "+utf8(p.filename()),tell);
 walk(out);
 }else note(p);
-}catch(const std::exception& e){problems.push_back(utf8(p.filename())+": "+e.what());}
+}catch(const std::exception& e){gripes.push_back(utf8(p.filename())+": "+e.what());}
 for(size_t i=0,n=apks.size();i<n;i++){
 fs::path dir=apks[i].parent_path();
 std::error_code ec;
@@ -580,10 +684,32 @@ if(f.is_directory(e2)&&name.find('.')!=std::string::npos)for(auto& g:fs::directo
 }
 }
 std::vector<std::string> done;
-if(apks.empty()&&problems.empty())problems.push_back("No .apk found in what you dropped.");
-for(auto& a:apks)try{done.push_back(importOne(a,files,progress));}
-catch(const std::exception& e){problems.push_back(utf8(a.filename())+": "+e.what());}
-for(auto& t:temporary){std::error_code ec;fs::remove_all(t,ec);}
+if(apks.empty()&&gripes.empty())gripes.push_back("No .apk found in what you dropped.");
+std::vector<fs::path> mains;
+std::map<std::string,std::vector<fs::path>> splits;
+std::map<fs::path,std::string> ids;
+for(auto& a:apks)try{
+auto h=readHead(a);
+ids[a]=h.package;
+if(h.split.empty())mains.push_back(a);
+else splits[h.package].push_back(a);
+}catch(const std::exception&){mains.push_back(a);}
+if(mains.empty()&&!apks.empty())gripes.push_back("These are only parts of a game. Add its base APK together with them.");
+std::vector<std::string> paid;
+std::string games;
+for(auto& a:mains)try{
+tell("Checking the Meta store",0);
+std::string price;
+if(!ids[a].empty()&&!allowed(ids[a],price)){
+games+=(games.empty()?"":",")+ids[a];
+paid.push_back(utf8(a.filename())+" costs "+price+" on the Meta store, so ApkVR did not keep it.");
+for(auto& g:library())if(g.package==ids[a]&&!g.offered)removeGame(g);
+continue;
+}
+done.push_back(addGame(a,files,splits[ids[a]],tell));
+}catch(const std::exception& e){gripes.push_back(utf8(a.filename())+": "+e.what());}
+if(std::string s=warn(paid,games);!s.empty())gripes.push_back(s);
+for(auto& t:unzipped){std::error_code ec;fs::remove_all(t,ec);}
 return done;
 }
 std::string readLog(const fs::path& file){
@@ -597,32 +723,37 @@ in.read(s.data(),(std::streamsize)s.size());
 return s;
 }
 Outcome play(const Game& g,const std::function<void()>& shown){
+if(banned())return {true,blocked};
 if(!ready())return {true,"Set up the Android files first."};
+if(std::string price;!allowed(g.package,price)){
+removeGame(g);
+return {true,warn({g.name+" costs "+price+" on the Meta store, so ApkVR removed it."},g.package)};
+}
 unpackCore([](const std::string&,float){});
 if(loadGame(g.package,L"core")!=coreVersion){
+fs::path libs=g.folder/L"lib"/L"arm64";
+placeRuntime(libs,g.old);
+if(!g.old)for(auto& f:fs::directory_iterator(core()/L"runtime")){
 std::error_code e;
-for(auto& f:fs::directory_iterator(core()/L"runtime",e)){
-fs::path to=g.folder/L"lib"/L"arm64"/f.path().filename();
 std::string n=utf8(f.path().filename());
-fs::copy_file(f.path(),to,fs::copy_options::overwrite_existing,e);
-if(n.size()>6)fs::copy_file(f.path(),to.parent_path()/path8(n.substr(3,n.size()-6)),fs::copy_options::skip_existing,e);
+if(n.size()>6)fs::copy_file(f.path(),libs/path8(n.substr(3,n.size()-6)),fs::copy_options::skip_existing,e);
 }
 saveGame(g.package,L"core",coreVersion);
 }
-fs::path log=logFile(g.package),screen=log,result=log;
+fs::path log=logFile(g.package),screen=log,endNote=log;
 screen.replace_extension(L".screen.txt");
-result.replace_extension(L".result");
+endNote.replace_extension(L".result");
 std::error_code ec;
-fs::remove(result,ec);
+fs::remove(endNote,ec);
 Child c=start(L"\""+self().wstring()+L"\" --play "+wide(g.package),home(),screen,false);
-if(!c.process)return {true,"The game could not start. Your antivirus may have blocked it."};
+if(!c.running)return {true,"The game could not start. Your antivirus may have blocked it."};
 bool seen=false;
-while(WaitForSingleObject(c.process,seen?INFINITE:200)==WAIT_TIMEOUT)if(!seen&&FindWindowW(L"apkvrGame",nullptr)){seen=true;shown();}
+while(WaitForSingleObject(c.running,seen?INFINITE:200)==WAIT_TIMEOUT)if(!seen&&FindWindowW(L"apkvrGame",nullptr)){seen=true;shown();}
 DWORD code=0;
-GetExitCodeProcess(c.process,&code);
+GetExitCodeProcess(c.running,&code);
 finish(c);
 saveGame(g.package,L"played",std::to_string((long long)time(nullptr)));
-std::string text=readLog(result);
+std::string text=readLog(endNote);
 if(text.empty()&&code)text=g.name+" closed unexpectedly. Open log shows the details.";
 return {!text.empty(),text};
 }

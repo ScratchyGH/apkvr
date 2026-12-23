@@ -141,7 +141,7 @@ list.push_back(std::move(out));
 }
 std::string operator[](size_t i)const{return i<list.size()?list[i]:"";}
 };
-struct Attribute{std::string name,value;uint32_t id=0,type=0,data=0;};
+struct Attribute{std::string name,word;uint32_t id=0,type=0,number=0;};
 using Element=std::function<void(const std::string&,const std::vector<Attribute>&)>;
 static void readXml(const std::string& s,const Element& element,const std::function<void()>& leave=nullptr){
 Strings names;
@@ -161,9 +161,9 @@ uint32_t n=at<uint32_t>(s,q+4),raw=at<uint32_t>(s,q+8);
 a.name=names[n];
 a.id=n<ids.size()?ids[n]:0;
 a.type=at<uint8_t>(s,q+15);
-a.data=at<uint32_t>(s,q+16);
-if(a.type==3)a.value=names[a.data];
-else if(raw!=0xffffffff)a.value=names[raw];
+a.number=at<uint32_t>(s,q+16);
+if(a.type==3)a.word=names[a.number];
+else if(raw!=0xffffffff)a.word=names[raw];
 list.push_back(std::move(a));
 }
 element(names[at<uint32_t>(s,b+4)],list);
@@ -176,7 +176,7 @@ class Table{
 std::string s;
 Strings pool;
 public:
-explicit Table(std::string data):s(std::move(data)){}
+explicit Table(std::string gameText):s(std::move(gameText)){}
 std::vector<Value> values(uint32_t id,int depth=0){
 std::vector<Value> out;
 if(!id||depth>6)return out;
@@ -214,11 +214,11 @@ size_t e=q+start+place;
 int mode=at<uint16_t>(s,e+2);
 Value v;
 v.density=at<uint16_t>(s,q+20+14);
-uint32_t kind=0,data=0;
-if(mode&8){kind=mode>>8;data=at<uint32_t>(s,e+4);}
-else if(!(mode&1)){kind=at<uint8_t>(s,e+8+3);data=at<uint32_t>(s,e+8+4);}
-if(kind==3)v.text=pool[data];
-else if(kind==1)v.reference=data;
+uint32_t kind=0,gameText=0;
+if(mode&8){kind=mode>>8;gameText=at<uint32_t>(s,e+4);}
+else if(!(mode&1)){kind=at<uint8_t>(s,e+8+3);gameText=at<uint32_t>(s,e+8+4);}
+if(kind==3)v.text=pool[gameText];
+else if(kind==1)v.reference=gameText;
 if(kind==3||kind==1){
 uint16_t language=at<uint16_t>(s,q+20+8);
 if(language&&language!=0x6e65)v.density=-1;
@@ -252,7 +252,7 @@ static const Attribute* pick(const Part& e,uint32_t id){
 for(auto& a:e.list)if(a.id==id)return &a;
 return nullptr;
 }
-static std::string named(const Part& e){auto* a=pick(e,0x01010003);return a?a->value:"";}
+static std::string named(const Part& e){auto* a=pick(e,0x01010003);return a?a->word:"";}
 static std::string whole(const std::string& name,const std::string& package){
 if(name.empty())return name;
 if(name[0]=='.')return package+name;
@@ -261,15 +261,15 @@ return name.find('.')==std::string::npos?package+"."+name:name;
 static std::string typed(const Attribute& a,bool resource){
 char b[64];
 float f;
-std::memcpy(&f,&a.data,4);
+std::memcpy(&f,&a.number,4);
 switch(a.type){
-case 1:snprintf(b,64,resource?"int:0x%08x":"ref:0x%08x",a.data);return b;
+case 1:snprintf(b,64,resource?"int:0x%08x":"ref:0x%08x",a.number);return b;
 case 4:snprintf(b,64,"float:%.9g",f);return b;
-case 16:snprintf(b,64,"int:%d",(int)a.data);return b;
-case 17:snprintf(b,64,"int:0x%08x",a.data);return b;
-case 18:return a.data?"boolean:true":"boolean:false";
+case 16:snprintf(b,64,"int:%d",(int)a.number);return b;
+case 17:snprintf(b,64,"int:0x%08x",a.number);return b;
+case 18:return a.number?"boolean:true":"boolean:false";
 }
-std::string s="string:"+a.value;
+std::string s="string:"+a.word;
 for(auto& c:s)if(c=='\n'||c=='\r')c=' ';
 return s;
 }
@@ -283,14 +283,14 @@ static std::string style(const Part& e){
 auto* a=pick(e,0x01010000);
 char b[16];
 if(!a||a->type!=1)return "";
-snprintf(b,16,"0x%08x",a->data);
+snprintf(b,16,"0x%08x",a->number);
 return b;
 }
 static void describe(const Part& root,ApkInfo& a){
 a.target=32;
 const Part* app=nullptr;
 for(auto& e:root.inside){
-if(e.tag=="uses-sdk")if(auto* t=pick(e,0x01010270);t&&t->type==16)a.target=(int)t->data;
+if(e.tag=="uses-sdk")if(auto* t=pick(e,0x01010270);t&&t->type==16)a.target=(int)t->number;
 if(e.tag=="application")app=&e;
 }
 if(!app)return;
@@ -320,7 +320,7 @@ if(!launch)return;
 std::string name=whole(named(*launch),a.package);
 const Part* real=launch;
 if(launch->tag=="activity-alias")if(auto* t=pick(*launch,0x01010202)){
-name=whole(t->value,a.package);
+name=whole(t->word,a.package);
 for(auto& e:app->inside)if(e.tag=="activity"&&whole(named(e),a.package)==name)real=&e;
 }
 p["activity"]=name;
@@ -328,6 +328,17 @@ if(!style(*real).empty())p["activity.theme"]=style(*real);
 if(!kinds.empty())p["activity.categories"]=kinds;
 meta(*real,"activity.meta.",p);
 if(real!=launch)meta(*launch,"activity.meta.",p);
+}
+ApkHead readHead(const fs::path& file){
+ApkHead h;
+Zip zip(file);
+if(auto* manifest=zip.find("AndroidManifest.xml"))readXml(zip.text(*manifest,16u<<20),[&](const std::string& tag,const std::vector<Attribute>& list){
+if(tag=="manifest")for(auto& t:list){
+if(t.name=="package")h.package=t.word;
+if(t.name=="split")h.split=t.word;
+}
+});
+return h;
 }
 ApkInfo readApk(const fs::path& file){
 Zip zip(file);
@@ -341,16 +352,16 @@ readXml(zip.text(*manifest,16u<<20),[&](const std::string& tag,const std::vector
 open.push_back({tag,list,{}});
 for(auto& t:list){
 if(tag=="manifest"){
-if(t.name=="package")a.package=t.value;
-if(t.id==0x0101021b)a.code=t.data;
-if(t.id==0x01010576)major=t.data;
-if(t.id==0x0101021c)a.version=t.value;
+if(t.name=="package")a.package=t.word;
+if(t.id==0x0101021b)a.code=t.number;
+if(t.id==0x01010576)major=t.number;
+if(t.id==0x0101021c)a.version=t.word;
 }
 if(tag=="application"){
-if(t.id==0x01010001){if(t.type==1)label=t.data;else a.label=t.value;}
-if(t.id==0x01010002&&t.type==1)icon=t.data;
+if(t.id==0x01010001){if(t.type==1)label=t.number;else a.label=t.word;}
+if(t.id==0x01010002&&t.type==1)icon=t.number;
 }
-if(t.value.find("com.oculus.intent.category.VR")!=std::string::npos||t.value.find("IMMERSIVE_HMD")!=std::string::npos||t.value=="com.samsung.android.vr.application.mode"||t.value=="android.hardware.vr.headtracking")a.vr=true;
+if(t.word.find("com.oculus.intent.category.VR")!=std::string::npos||t.word.find("IMMERSIVE_HMD")!=std::string::npos||t.word=="com.samsung.android.vr.application.mode"||t.word=="android.hardware.vr.headtracking")a.vr=true;
 }
 },[&]{
 if(open.empty())return;
@@ -377,7 +388,7 @@ pick(icon);
 if(a.icon.empty()&&!xml.empty())if(auto* x=zip.find(xml)){
 uint32_t front=0;
 readXml(zip.text(*x,1u<<20),[&](const std::string& tag,const std::vector<Attribute>& list){
-if(tag=="foreground")for(auto& t:list)if(t.type==1)front=t.data;
+if(tag=="foreground")for(auto& t:list)if(t.type==1)front=t.number;
 });
 pick(front);
 }
@@ -385,11 +396,11 @@ pick(front);
 bool arm64=false,arm32=false,native=false;
 uint64_t largest=0;
 std::string names;
-const Entry* data=nullptr;
+const Entry* gameText=nullptr;
 const Entry* script=nullptr;
 for(auto& e:zip.entries){
 arm64|=e.name.starts_with("lib/arm64-v8a/");
-arm32|=e.name.starts_with("lib/armeabi-v7a/");
+arm32|=e.name.starts_with("lib/armeabi");
 native|=e.name.starts_with("lib/")&&e.name.ends_with(".so");
 if(a.icon.empty()||!largest){
 if(!a.icon.empty())largest=1;
@@ -397,7 +408,7 @@ if(!a.icon.empty())largest=1;
 if(e.name.ends_with("/libunity.so"))a.engine="Unity";
 else if(e.name.ends_with("/libUE4.so")||e.name.ends_with("/libUnreal.so"))a.engine="Unreal";
 else if(e.name.ends_with("/libgodot_android.so"))a.engine="Godot";
-if(e.name.ends_with("Metadata/global-metadata.dat"))data=&e;
+if(e.name.ends_with("Metadata/global-metadata.dat"))gameText=&e;
 if(e.name.ends_with("Managed/Assembly-CSharp.dll"))script=&e;
 if(e.name.find("godot-xr-tools")!=std::string::npos)names+=e.name+"\n";
 }
@@ -406,8 +417,8 @@ a.old=arm32&&!arm64;
 describe(root,a);
 if(a.icon.empty())for(auto& e:zip.entries)if(image(e.name)&&lower(e.name).find("icon")!=std::string::npos&&e.size>largest){largest=e.size;a.icon=e.name;}
 bool readable=false;
-if(data){
-std::string s=zip.text(*data);
+if(gameText){
+std::string s=zip.text(*gameText);
 readable=at<uint32_t>(s,0)==0xfab11baf;
 names+=s;
 }else if(script){

@@ -1,5 +1,5 @@
 diff --git a/android-runtime/CMakeLists.txt b/android-runtime/CMakeLists.txt
-index c8c07a2..009859d 100644
+index c8c07a2..e069514 100644
 --- a/android-runtime/CMakeLists.txt
 +++ b/android-runtime/CMakeLists.txt
 @@ -3,6 +3,7 @@ add_library(openxr_runtime SHARED
@@ -10,10 +10,32 @@ index c8c07a2..009859d 100644
    swapchain.cpp
    input.cpp
    vulkan_backend.cpp
+@@ -27,6 +28,12 @@ if(ANDROID)
+   add_library(vrapiimpl SHARED vrapi/vrapi_impl.cpp)
+   target_include_directories(vrapiimpl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/openxr_dispatch)
+   target_link_libraries(vrapiimpl PRIVATE log GLESv3 EGL vulkan dl)
++  if(ANDROID_ABI STREQUAL "armeabi-v7a")
++    foreach(library openxr_runtime vrapiimpl)
++      target_sources(${library} PRIVATE properties32.cpp)
++      target_link_options(${library} PRIVATE -Wl,--wrap=__system_property_get)
++    endforeach()
++  endif()
+   option(REFRACT_BUILD_VULKAN_SMOKE "Build the on-device Vulkan readback regression" OFF)
+   if(REFRACT_BUILD_VULKAN_SMOKE)
+     add_executable(refract_vulkan_smoke ../tests/vulkan_android_smoke.cpp vulkan_backend.cpp)
 diff --git a/android-runtime/game_patches.cpp b/android-runtime/game_patches.cpp
-index 2bd7d16..3df370a 100644
+index 2bd7d16..ffc77ca 100644
 --- a/android-runtime/game_patches.cpp
 +++ b/android-runtime/game_patches.cpp
+@@ -94,7 +94,7 @@ void* find_export(const dl_phdr_info* info, const char* symbol)
+     const auto match = [&](uint32_t index) -> void* {
+         const ElfW(Sym)& sym = symbols[index];
+         // Plain functions only: an IFUNC's value is its resolver, not the function.
+-        if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0 || ELF64_ST_TYPE(sym.st_info) != STT_FUNC ||
++        if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0 || (sym.st_info & 0xf) != STT_FUNC ||
+             std::strcmp(strings + sym.st_name, symbol) != 0)
+             return nullptr;
+         return reinterpret_cast<void*>(info->dlpi_addr + sym.st_value);
 @@ -190,7 +190,7 @@ void apply_unity_quality()
      if (target <= 0) return;
      // Unity's quality setters assert the main thread.
@@ -34,6 +56,1277 @@ index c30caac..79e5434 100644
 +void apply_quality();
 +
  } // namespace refract::runtime
+diff --git a/android-runtime/gles_share.cpp b/android-runtime/gles_share.cpp
+index 0cbfd61..05cee55 100644
+--- a/android-runtime/gles_share.cpp
++++ b/android-runtime/gles_share.cpp
+@@ -16,6 +16,14 @@ PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC g_getNativeClientBuffer = nullptr;
+ PFNEGLCREATEIMAGEKHRPROC g_createImage = nullptr;
+ PFNEGLDESTROYIMAGEKHRPROC g_destroyImage = nullptr;
+ PFNGLEGLIMAGETARGETTEXTURE2DOESPROC g_imageTargetTexture = nullptr;
++using AcquireTextures = void (*)(GLuint, const GLuint*, const GLenum*);
++using ReleaseTextures = void (*)(GLuint, const GLuint*, GLenum*);
++AcquireTextures g_acquireTextures = nullptr;
++ReleaseTextures g_releaseTextures = nullptr;
++constexpr EGLint kVulkanInstance = 0x34A9, kVulkanPhysicalDevice = 0x34AB, kVulkanDevice = 0x34AC, kVulkanQueueFamily = 0x34D0;
++constexpr EGLenum kVulkanImage = 0x34D3;
++constexpr EGLint kVulkanImageInfoHigh = 0x34D4, kVulkanImageInfoLow = 0x34D5;
++constexpr GLenum kLayoutColorAttachment = 0x958E;
+ 
+ bool property_is(const char* name, const char* value)
+ {
+@@ -128,14 +136,37 @@ void GlesShare::configure(const XrGraphicsBindingOpenGLESAndroidKHR& binding, Vu
+     __android_log_print(ANDROID_LOG_INFO, kTag, "GLES session: display=%p config=%p context=%p", display_, config_, appContext_);
+ }
+ 
++bool GlesShare::borrow_device()
++{
++    using QueryDisplay = EGLBoolean (*)(EGLDisplay, EGLint, EGLAttrib*);
++    using QueryDevice = EGLBoolean (*)(EGLDeviceEXT, EGLint, EGLAttrib*);
++    const auto queryDisplay = reinterpret_cast<QueryDisplay>(eglGetProcAddress("eglQueryDisplayAttribEXT"));
++    const auto queryDevice = reinterpret_cast<QueryDevice>(eglGetProcAddress("eglQueryDeviceAttribEXT"));
++    g_acquireTextures = reinterpret_cast<AcquireTextures>(eglGetProcAddress("glAcquireTexturesANGLE"));
++    g_releaseTextures = reinterpret_cast<ReleaseTextures>(eglGetProcAddress("glReleaseTexturesANGLE"));
++    const char* extensions = eglQueryString(display_, EGL_EXTENSIONS);
++    if (!queryDisplay || !queryDevice || !g_acquireTextures || !g_releaseTextures || !extensions || !std::strstr(extensions, "EGL_ANGLE_vulkan_image")) return false;
++    EGLAttrib device = 0, instance = 0, physical = 0, logical = 0, family = 0;
++    if (!queryDisplay(display_, EGL_DEVICE_EXT, &device) || !device) return false;
++    const auto from = reinterpret_cast<EGLDeviceEXT>(device);
++    if (!queryDevice(from, kVulkanInstance, &instance) || !queryDevice(from, kVulkanPhysicalDevice, &physical) ||
++        !queryDevice(from, kVulkanDevice, &logical) || !queryDevice(from, kVulkanQueueFamily, &family)) return false;
++    const XrGraphicsBindingVulkanKHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR, nullptr, reinterpret_cast<VkInstance>(instance),
++        reinterpret_cast<VkPhysicalDevice>(physical), reinterpret_cast<VkDevice>(logical), static_cast<uint32_t>(family), 0};
++    if (!vulkan_->initialize(binding)) return false;
++    __android_log_print(ANDROID_LOG_INFO, kTag, "sharing the Vulkan device behind OpenGL");
++    return true;
++}
++
+ bool GlesShare::setup()
+ {
++    borrowed_ = !vulkan_->active() && borrow_device();
+     if (!vulkan_->active() && !vulkan_->initialize_private()) return false;
+     g_getNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+     g_createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
+     g_destroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+     g_imageTargetTexture = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+-    if (!g_getNativeClientBuffer || !g_createImage || !g_destroyImage || !g_imageTargetTexture) {
++    if ((!borrowed_ && !g_getNativeClientBuffer) || !g_createImage || !g_destroyImage || !g_imageTargetTexture) {
+         __android_log_print(ANDROID_LOG_WARN, kTag, "missing EGL image entry points");
+         return false;
+     }
+@@ -171,8 +202,29 @@ bool GlesShare::setup()
+ 
+ bool GlesShare::ensure_mirror(Mirror& mirror, uint32_t width, uint32_t height)
+ {
+-    if (mirror.buffer && mirror.width == width && mirror.height == height) return true;
++    if ((mirror.buffer || mirror.vkImage) && mirror.width == width && mirror.height == height) return true;
+     release_mirror(mirror);
++    if (borrowed_) {
++        VkImageCreateInfo info{};
++        if (!vulkan_->create_shared_image(width, height, mirror.vkImage, mirror.memory, info)) return false;
++        const auto address = reinterpret_cast<uintptr_t>(&info);
++        const EGLint attributes[] = {kVulkanImageInfoHigh, static_cast<EGLint>(address >> 32), kVulkanImageInfoLow, static_cast<EGLint>(address & 0xffffffffu), EGL_NONE};
++        mirror.image = g_createImage(display_, EGL_NO_CONTEXT, kVulkanImage, reinterpret_cast<EGLClientBuffer>(&mirror.vkImage), attributes);
++        if (mirror.image == EGL_NO_IMAGE_KHR) {
++            __android_log_print(ANDROID_LOG_WARN, kTag, "sharing an image failed: 0x%x", eglGetError());
++            release_mirror(mirror);
++            return false;
++        }
++        glGenTextures(1, &mirror.texture);
++        glBindTexture(GL_TEXTURE_2D, mirror.texture);
++        g_imageTargetTexture(GL_TEXTURE_2D, static_cast<GLeglImageOES>(mirror.image));
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        mirror.width = width; mirror.height = height;
++        __android_log_print(ANDROID_LOG_INFO, kTag, "shared mirror %ux%u ready", width, height);
++        return true;
++    }
+     AHardwareBuffer_Desc desc{};
+     desc.width = width; desc.height = height; desc.layers = 1;
+     desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+@@ -272,6 +324,7 @@ bool GlesShare::prepare(const Source sources[2], VulkanSwapchain out[2], XrSwapc
+         const uint32_t height = static_cast<uint32_t>(source.rect.extent.height);
+         Mirror& mirror = mirrors_[ring_][used_ + eye];
+         if (!ensure_mirror(mirror, width, height)) { failed_ = true; return false; }
++        if (borrowed_ && mirror.layout) g_acquireTextures(1, &mirror.texture, &mirror.layout);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mirror.texture, 0);
+         glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+         const int program = source.array ? 1 : 0;
+@@ -321,7 +374,7 @@ bool GlesShare::prepare(const Source sources[2], VulkanSwapchain out[2], XrSwapc
+         out[eye].images[0] = mirror.vkImage;
+         out[eye].format = VK_FORMAT_R8G8B8A8_UNORM;
+         out[eye].layers = 1;
+-        out[eye].external = true;
++        out[eye].external = !borrowed_;
+         outSub[eye] = {};
+         outSub[eye].imageRect.extent = source.rect.extent;
+     }
+@@ -333,7 +386,17 @@ bool GlesShare::prepare(const Source sources[2], VulkanSwapchain out[2], XrSwapc
+     }
+     // Vulkan reads the buffers next; finishing guarantees gfxstream sees the finished copy.
+     // debug.refract.gles_sync=flush only flushes (the host decodes GL and Vulkan in order).
+-    if (property_is("debug.refract.gles_sync", "flush")) glFlush();
++    if (borrowed_) {
++        for (uint32_t eye = 0; eye < 2; ++eye) {
++            Mirror& mirror = mirrors_[ring_][used_ + eye];
++            g_releaseTextures(1, &mirror.texture, &mirror.layout);
++            if (mirror.layout != kLayoutColorAttachment) {
++                __android_log_print(ANDROID_LOG_WARN, kTag, "shared mirror came back in layout 0x%x", mirror.layout);
++                failed_ = true;
++                return false;
++            }
++        }
++    } else if (property_is("debug.refract.gles_sync", "flush")) glFlush();
+     else glFinish();
+     used_ += 2;
+     return true;
+diff --git a/android-runtime/gles_share.h b/android-runtime/gles_share.h
+index 371a625..fd08b8c 100644
+--- a/android-runtime/gles_share.h
++++ b/android-runtime/gles_share.h
+@@ -47,12 +47,14 @@ private:
+         VkImage vkImage = VK_NULL_HANDLE;
+         VkDeviceMemory memory = VK_NULL_HANDLE;
+         uint32_t width = 0, height = 0;
++        GLenum layout = 0;
+     };
+     bool setup();
++    bool borrow_device();
+     bool ensure_mirror(Mirror& mirror, uint32_t width, uint32_t height);
+     void release_mirror(Mirror& mirror);
+     VulkanBackend* vulkan_ = nullptr;
+-    bool configured_ = false, failed_ = false, ready_ = false;
++    bool configured_ = false, failed_ = false, ready_ = false, borrowed_ = false;
+     EGLDisplay display_ = EGL_NO_DISPLAY;
+     EGLConfig config_ = nullptr;
+     EGLContext appContext_ = EGL_NO_CONTEXT, context_ = EGL_NO_CONTEXT;
+diff --git a/android-runtime/names.h b/android-runtime/names.h
+new file mode 100644
+index 0000000..198e7e7
+--- /dev/null
++++ b/android-runtime/names.h
+@@ -0,0 +1,983 @@
++#pragma once
++#include <cstdio>
++namespace refract::runtime{
++inline const char* result_name(int v){
++switch(v){
++case 0:return "XR_SUCCESS";
++case 1:return "XR_TIMEOUT_EXPIRED";
++case 3:return "XR_SESSION_LOSS_PENDING";
++case 4:return "XR_EVENT_UNAVAILABLE";
++case 7:return "XR_SPACE_BOUNDS_UNAVAILABLE";
++case 8:return "XR_SESSION_NOT_FOCUSED";
++case 9:return "XR_FRAME_DISCARDED";
++case -1:return "XR_ERROR_VALIDATION_FAILURE";
++case -2:return "XR_ERROR_RUNTIME_FAILURE";
++case -3:return "XR_ERROR_OUT_OF_MEMORY";
++case -4:return "XR_ERROR_API_VERSION_UNSUPPORTED";
++case -6:return "XR_ERROR_INITIALIZATION_FAILED";
++case -7:return "XR_ERROR_FUNCTION_UNSUPPORTED";
++case -8:return "XR_ERROR_FEATURE_UNSUPPORTED";
++case -9:return "XR_ERROR_EXTENSION_NOT_PRESENT";
++case -10:return "XR_ERROR_LIMIT_REACHED";
++case -11:return "XR_ERROR_SIZE_INSUFFICIENT";
++case -12:return "XR_ERROR_HANDLE_INVALID";
++case -13:return "XR_ERROR_INSTANCE_LOST";
++case -14:return "XR_ERROR_SESSION_RUNNING";
++case -16:return "XR_ERROR_SESSION_NOT_RUNNING";
++case -17:return "XR_ERROR_SESSION_LOST";
++case -18:return "XR_ERROR_SYSTEM_INVALID";
++case -19:return "XR_ERROR_PATH_INVALID";
++case -20:return "XR_ERROR_PATH_COUNT_EXCEEDED";
++case -21:return "XR_ERROR_PATH_FORMAT_INVALID";
++case -22:return "XR_ERROR_PATH_UNSUPPORTED";
++case -23:return "XR_ERROR_LAYER_INVALID";
++case -24:return "XR_ERROR_LAYER_LIMIT_EXCEEDED";
++case -25:return "XR_ERROR_SWAPCHAIN_RECT_INVALID";
++case -26:return "XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED";
++case -27:return "XR_ERROR_ACTION_TYPE_MISMATCH";
++case -28:return "XR_ERROR_SESSION_NOT_READY";
++case -29:return "XR_ERROR_SESSION_NOT_STOPPING";
++case -30:return "XR_ERROR_TIME_INVALID";
++case -31:return "XR_ERROR_REFERENCE_SPACE_UNSUPPORTED";
++case -32:return "XR_ERROR_FILE_ACCESS_ERROR";
++case -33:return "XR_ERROR_FILE_CONTENTS_INVALID";
++case -34:return "XR_ERROR_FORM_FACTOR_UNSUPPORTED";
++case -35:return "XR_ERROR_FORM_FACTOR_UNAVAILABLE";
++case -36:return "XR_ERROR_API_LAYER_NOT_PRESENT";
++case -37:return "XR_ERROR_CALL_ORDER_INVALID";
++case -38:return "XR_ERROR_GRAPHICS_DEVICE_INVALID";
++case -39:return "XR_ERROR_POSE_INVALID";
++case -40:return "XR_ERROR_INDEX_OUT_OF_RANGE";
++case -41:return "XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED";
++case -42:return "XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED";
++case -44:return "XR_ERROR_NAME_DUPLICATED";
++case -45:return "XR_ERROR_NAME_INVALID";
++case -46:return "XR_ERROR_ACTIONSET_NOT_ATTACHED";
++case -47:return "XR_ERROR_ACTIONSETS_ALREADY_ATTACHED";
++case -48:return "XR_ERROR_LOCALIZED_NAME_DUPLICATED";
++case -49:return "XR_ERROR_LOCALIZED_NAME_INVALID";
++case -50:return "XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING";
++case -51:return "XR_ERROR_RUNTIME_UNAVAILABLE";
++case -1000710001:return "XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED";
++case -1000710000:return "XR_ERROR_PERMISSION_INSUFFICIENT";
++case -1000003000:return "XR_ERROR_ANDROID_THREAD_SETTINGS_ID_INVALID_KHR";
++case -1000003001:return "XR_ERROR_ANDROID_THREAD_SETTINGS_FAILURE_KHR";
++case -1000039001:return "XR_ERROR_CREATE_SPATIAL_ANCHOR_FAILED_MSFT";
++case -1000053000:return "XR_ERROR_SECONDARY_VIEW_CONFIGURATION_TYPE_NOT_ENABLED_MSFT";
++case -1000055000:return "XR_ERROR_CONTROLLER_MODEL_KEY_INVALID_MSFT";
++case -1000066000:return "XR_ERROR_REPROJECTION_MODE_UNSUPPORTED_MSFT";
++case -1000097000:return "XR_ERROR_COMPUTE_NEW_SCENE_NOT_COMPLETED_MSFT";
++case -1000097001:return "XR_ERROR_SCENE_COMPONENT_ID_INVALID_MSFT";
++case -1000097002:return "XR_ERROR_SCENE_COMPONENT_TYPE_MISMATCH_MSFT";
++case -1000097003:return "XR_ERROR_SCENE_MESH_BUFFER_ID_INVALID_MSFT";
++case -1000097004:return "XR_ERROR_SCENE_COMPUTE_FEATURE_INCOMPATIBLE_MSFT";
++case -1000097005:return "XR_ERROR_SCENE_COMPUTE_CONSISTENCY_MISMATCH_MSFT";
++case -1000101000:return "XR_ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB";
++case -1000108000:return "XR_ERROR_COLOR_SPACE_UNSUPPORTED_FB";
++case -1000113000:return "XR_ERROR_SPACE_COMPONENT_NOT_SUPPORTED_FB";
++case -1000113001:return "XR_ERROR_SPACE_COMPONENT_NOT_ENABLED_FB";
++case -1000113002:return "XR_ERROR_SPACE_COMPONENT_STATUS_PENDING_FB";
++case -1000113003:return "XR_ERROR_SPACE_COMPONENT_STATUS_ALREADY_SET_FB";
++case -1000118000:return "XR_ERROR_UNEXPECTED_STATE_PASSTHROUGH_FB";
++case -1000118001:return "XR_ERROR_FEATURE_ALREADY_CREATED_PASSTHROUGH_FB";
++case -1000118002:return "XR_ERROR_FEATURE_REQUIRED_PASSTHROUGH_FB";
++case -1000118003:return "XR_ERROR_NOT_PERMITTED_PASSTHROUGH_FB";
++case -1000118004:return "XR_ERROR_INSUFFICIENT_RESOURCES_PASSTHROUGH_FB";
++case -1000118050:return "XR_ERROR_UNKNOWN_PASSTHROUGH_FB";
++case -1000119000:return "XR_ERROR_RENDER_MODEL_KEY_INVALID_FB";
++case 1000119020:return "XR_RENDER_MODEL_UNAVAILABLE_FB";
++case -1000124000:return "XR_ERROR_MARKER_NOT_TRACKED_VARJO";
++case -1000124001:return "XR_ERROR_MARKER_ID_INVALID_VARJO";
++case -1000138000:return "XR_ERROR_MARKER_DETECTOR_PERMISSION_DENIED_ML";
++case -1000138001:return "XR_ERROR_MARKER_DETECTOR_LOCATE_FAILED_ML";
++case -1000138002:return "XR_ERROR_MARKER_DETECTOR_INVALID_DATA_QUERY_ML";
++case -1000138003:return "XR_ERROR_MARKER_DETECTOR_INVALID_CREATE_INFO_ML";
++case -1000138004:return "XR_ERROR_MARKER_INVALID_ML";
++case -1000139000:return "XR_ERROR_LOCALIZATION_MAP_INCOMPATIBLE_ML";
++case -1000139001:return "XR_ERROR_LOCALIZATION_MAP_UNAVAILABLE_ML";
++case -1000139002:return "XR_ERROR_LOCALIZATION_MAP_FAIL_ML";
++case -1000139003:return "XR_ERROR_LOCALIZATION_MAP_IMPORT_EXPORT_PERMISSION_DENIED_ML";
++case -1000139004:return "XR_ERROR_LOCALIZATION_MAP_PERMISSION_DENIED_ML";
++case -1000139005:return "XR_ERROR_LOCALIZATION_MAP_ALREADY_EXISTS_ML";
++case -1000139006:return "XR_ERROR_LOCALIZATION_MAP_CANNOT_EXPORT_CLOUD_MAP_ML";
++case -1000140000:return "XR_ERROR_SPATIAL_ANCHORS_PERMISSION_DENIED_ML";
++case -1000140001:return "XR_ERROR_SPATIAL_ANCHORS_NOT_LOCALIZED_ML";
++case -1000140002:return "XR_ERROR_SPATIAL_ANCHORS_OUT_OF_MAP_BOUNDS_ML";
++case -1000140003:return "XR_ERROR_SPATIAL_ANCHORS_SPACE_NOT_LOCATABLE_ML";
++case -1000141000:return "XR_ERROR_SPATIAL_ANCHORS_ANCHOR_NOT_FOUND_ML";
++case -1000142001:return "XR_ERROR_SPATIAL_ANCHOR_NAME_NOT_FOUND_MSFT";
++case -1000142002:return "XR_ERROR_SPATIAL_ANCHOR_NAME_INVALID_MSFT";
++case 1000147000:return "XR_SCENE_MARKER_DATA_NOT_STRING_MSFT";
++case -1000169000:return "XR_ERROR_SPACE_MAPPING_INSUFFICIENT_FB";
++case -1000169001:return "XR_ERROR_SPACE_LOCALIZATION_FAILED_FB";
++case -1000169002:return "XR_ERROR_SPACE_NETWORK_TIMEOUT_FB";
++case -1000169003:return "XR_ERROR_SPACE_NETWORK_REQUEST_FAILED_FB";
++case -1000169004:return "XR_ERROR_SPACE_CLOUD_STORAGE_DISABLED_FB";
++case -1000259000:return "XR_ERROR_SPACE_INSUFFICIENT_RESOURCES_META";
++case -1000259001:return "XR_ERROR_SPACE_STORAGE_AT_CAPACITY_META";
++case -1000259002:return "XR_ERROR_SPACE_INSUFFICIENT_VIEW_META";
++case -1000259003:return "XR_ERROR_SPACE_PERMISSION_INSUFFICIENT_META";
++case -1000259004:return "XR_ERROR_SPACE_RATE_LIMITED_META";
++case -1000259005:return "XR_ERROR_SPACE_TOO_DARK_META";
++case -1000259006:return "XR_ERROR_SPACE_TOO_BRIGHT_META";
++case -1000266000:return "XR_ERROR_PASSTHROUGH_COLOR_LUT_BUFFER_SIZE_MISMATCH_META";
++case 1000291000:return "XR_ENVIRONMENT_DEPTH_NOT_AVAILABLE_META";
++case -1000300000:return "XR_ERROR_RENDER_MODEL_ID_INVALID_EXT";
++case -1000300001:return "XR_ERROR_RENDER_MODEL_ASSET_UNAVAILABLE_EXT";
++case -1000300002:return "XR_ERROR_RENDER_MODEL_GLTF_EXTENSION_REQUIRED_EXT";
++case -1000301000:return "XR_ERROR_NOT_INTERACTION_RENDER_MODEL_EXT";
++case -1000306000:return "XR_ERROR_HINT_ALREADY_SET_QCOM";
++case -1000319000:return "XR_ERROR_NOT_AN_ANCHOR_HTC";
++case -1000389000:return "XR_ERROR_SPATIAL_ENTITY_ID_INVALID_BD";
++case -1000389001:return "XR_ERROR_SPATIAL_SENSING_SERVICE_UNAVAILABLE_BD";
++case -1000389002:return "XR_ERROR_ANCHOR_NOT_SUPPORTED_FOR_ENTITY_BD";
++case -1000390000:return "XR_ERROR_SPATIAL_ANCHOR_NOT_FOUND_BD";
++case -1000391000:return "XR_ERROR_SPATIAL_ANCHOR_SHARING_NETWORK_TIMEOUT_BD";
++case -1000391001:return "XR_ERROR_SPATIAL_ANCHOR_SHARING_AUTHENTICATION_FAILURE_BD";
++case -1000391002:return "XR_ERROR_SPATIAL_ANCHOR_SHARING_NETWORK_FAILURE_BD";
++case -1000391003:return "XR_ERROR_SPATIAL_ANCHOR_SHARING_LOCALIZATION_FAIL_BD";
++case -1000391004:return "XR_ERROR_SPATIAL_ANCHOR_SHARING_MAP_INSUFFICIENT_BD";
++case -1000392000:return "XR_ERROR_SCENE_CAPTURE_FAILURE_BD";
++case -1000429000:return "XR_ERROR_SPACE_NOT_LOCATABLE_EXT";
++case -1000429001:return "XR_ERROR_PLANE_DETECTION_PERMISSION_DENIED_EXT";
++case -1000455000:return "XR_ERROR_MISMATCHING_TRACKABLE_TYPE_ANDROID";
++case -1000455001:return "XR_ERROR_TRACKABLE_TYPE_NOT_SUPPORTED_ANDROID";
++case -1000457000:return "XR_ERROR_ANCHOR_ID_NOT_FOUND_ANDROID";
++case -1000457001:return "XR_ERROR_ANCHOR_ALREADY_PERSISTED_ANDROID";
++case -1000457002:return "XR_ERROR_ANCHOR_NOT_TRACKING_ANDROID";
++case -1000457003:return "XR_ERROR_PERSISTED_DATA_NOT_READY_ANDROID";
++case -1000458000:return "XR_ERROR_SERVICE_NOT_READY_ANDROID";
++case -1000462000:return "XR_ERROR_MESH_DATA_LIMIT_EXCEEDED_ANDROID";
++case -1000469001:return "XR_ERROR_FUTURE_PENDING_EXT";
++case -1000469002:return "XR_ERROR_FUTURE_INVALID_EXT";
++case -1000473000:return "XR_ERROR_SYSTEM_NOTIFICATION_PERMISSION_DENIED_ML";
++case -1000473001:return "XR_ERROR_SYSTEM_NOTIFICATION_INCOMPATIBLE_SKU_ML";
++case -1000474000:return "XR_ERROR_WORLD_MESH_DETECTOR_PERMISSION_DENIED_ML";
++case -1000474001:return "XR_ERROR_WORLD_MESH_DETECTOR_SPACE_NOT_LOCATABLE_ML";
++case 1000482000:return "XR_ERROR_FACIAL_EXPRESSION_PERMISSION_DENIED_ML";
++case 1000528000:return "XR_BOUNDARY_VISIBILITY_SUPPRESSION_NOT_ALLOWED_META";
++case -1000571001:return "XR_ERROR_COLOCATION_DISCOVERY_NETWORK_FAILED_META";
++case -1000571002:return "XR_ERROR_COLOCATION_DISCOVERY_NO_DISCOVERY_METHOD_META";
++case 1000571003:return "XR_COLOCATION_DISCOVERY_ALREADY_ADVERTISING_META";
++case 1000571004:return "XR_COLOCATION_DISCOVERY_ALREADY_DISCOVERING_META";
++case -1000572002:return "XR_ERROR_SPACE_GROUP_NOT_FOUND_META";
++case -1000701000:return "XR_ERROR_ANCHOR_NOT_OWNED_BY_CALLER_ANDROID";
++case -1000709000:return "XR_ERROR_IMAGE_FORMAT_UNSUPPORTED_ANDROID";
++case -1000740001:return "XR_ERROR_SPATIAL_CAPABILITY_UNSUPPORTED_EXT";
++case -1000740002:return "XR_ERROR_SPATIAL_ENTITY_ID_INVALID_EXT";
++case -1000740003:return "XR_ERROR_SPATIAL_BUFFER_ID_INVALID_EXT";
++case -1000740004:return "XR_ERROR_SPATIAL_COMPONENT_UNSUPPORTED_FOR_CAPABILITY_EXT";
++case -1000740005:return "XR_ERROR_SPATIAL_CAPABILITY_CONFIGURATION_INVALID_EXT";
++case -1000740006:return "XR_ERROR_SPATIAL_COMPONENT_NOT_ENABLED_EXT";
++case -1000755000:return "XR_ERROR_CAMERA_UNAVAILABLE_BD";
++case -1000755001:return "XR_ERROR_CAMERA_OCCUPIED_BD";
++case -1000755002:return "XR_ERROR_CAMERA_CAPTURE_SESSION_CAPTURING_BD";
++case -1000755003:return "XR_ERROR_CAMERA_CAPTURE_SESSION_NOT_CAPTURING_BD";
++case -1000755004:return "XR_ERROR_CAMERA_ID_INVALID_BD";
++case -1000755005:return "XR_ERROR_CAMERA_IMAGE_ID_INVALID_BD";
++case -1000755006:return "XR_ERROR_CAMERA_PROPERTY_TYPE_INVALID_BD";
++case -1000755007:return "XR_ERROR_CAMERA_CAPABILITY_TYPE_INVALID_BD";
++case -1000755008:return "XR_ERROR_IMAGE_BUFFER_EXHAUSTED_BD";
++case -1000763001:return "XR_ERROR_SPATIAL_PERSISTENCE_SCOPE_UNSUPPORTED_EXT";
++case -1000781001:return "XR_ERROR_SPATIAL_PERSISTENCE_SCOPE_INCOMPATIBLE_EXT";
++case -1000782001:return "XR_ERROR_SPATIAL_IMAGE_FORMAT_UNSUPPORTED_EXT";
++case -1000782002:return "XR_ERROR_SPATIAL_IMAGE_INVALID_EXT";
++case -1000782003:return "XR_ERROR_SPATIAL_IMAGE_SIZE_MISSING_EXT";
++case -1000787000:return "XR_ERROR_KEYLESS_AUTH_NOT_SETUP_ANDROID";
++case -1000787001:return "XR_ERROR_KEYLESS_AUTH_FAILED_ANDROID";
++case -1000789000:return "XR_ERROR_GEOSPATIAL_TRACKER_NOT_RUNNING_ANDROID";
++case -1000789001:return "XR_ERROR_GEOSPATIAL_COORDINATES_INVALID_ANDROID";
++case -1000789002:return "XR_ERROR_GEOSPATIAL_CLOUD_AUTH_FAILED_ANDROID";
++case -1000790001:return "XR_ERROR_SPATIAL_ANCHOR_ATTACHABLE_COMPONENT_NOT_FOUND_ANDROID";
++case -1000795001:return "XR_ERROR_SPATIAL_ANCHOR_ENTITY_ID_INVALID_ANDROID";
++case -1000797000:return "XR_ERROR_SURFACE_ANCHOR_LOCATION_UNSUPPORTED_ANDROID";
++case -1000810000:return "XR_ERROR_SPATIAL_CONTAINER_CLOSED_EXT";
++case -1000810001:return "XR_ERROR_SPATIAL_CONTAINERS_ENABLED_EXT";
++case -1000810002:return "XR_ERROR_SPATIAL_CONTAINERS_NOT_ENABLED_EXT";
++case -1000810003:return "XR_ERROR_COMPATIBLE_SPATIAL_CONTAINER_MISSING_EXT";
++case -1000813001:return "XR_ERROR_SPATIAL_CONTAINER_IS_RENDERING_EXT";
++case -1000813002:return "XR_ERROR_SPATIAL_CONTAINER_NOT_RENDERING_EXT";
++case -1000813003:return "XR_ERROR_SPATIAL_CONTAINER_MISSING_EXT";
++case -1000813004:return "XR_ERROR_SPATIAL_CONTAINER_DUPLICATE_EXT";
++case -1000813005:return "XR_ERROR_SPATIAL_CONTAINER_GRAPHICS_PRESENTATION_MISSING_EXT";
++}
++return nullptr;
++}
++inline const char* structure_name(int v){
++switch(v){
++case 0:return "XR_TYPE_UNKNOWN";
++case 1:return "XR_TYPE_API_LAYER_PROPERTIES";
++case 2:return "XR_TYPE_EXTENSION_PROPERTIES";
++case 3:return "XR_TYPE_INSTANCE_CREATE_INFO";
++case 4:return "XR_TYPE_SYSTEM_GET_INFO";
++case 5:return "XR_TYPE_SYSTEM_PROPERTIES";
++case 6:return "XR_TYPE_VIEW_LOCATE_INFO";
++case 7:return "XR_TYPE_VIEW";
++case 8:return "XR_TYPE_SESSION_CREATE_INFO";
++case 9:return "XR_TYPE_SWAPCHAIN_CREATE_INFO";
++case 10:return "XR_TYPE_SESSION_BEGIN_INFO";
++case 11:return "XR_TYPE_VIEW_STATE";
++case 12:return "XR_TYPE_FRAME_END_INFO";
++case 13:return "XR_TYPE_HAPTIC_VIBRATION";
++case 16:return "XR_TYPE_EVENT_DATA_BUFFER";
++case 17:return "XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING";
++case 18:return "XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED";
++case 23:return "XR_TYPE_ACTION_STATE_BOOLEAN";
++case 24:return "XR_TYPE_ACTION_STATE_FLOAT";
++case 25:return "XR_TYPE_ACTION_STATE_VECTOR2F";
++case 27:return "XR_TYPE_ACTION_STATE_POSE";
++case 28:return "XR_TYPE_ACTION_SET_CREATE_INFO";
++case 29:return "XR_TYPE_ACTION_CREATE_INFO";
++case 32:return "XR_TYPE_INSTANCE_PROPERTIES";
++case 33:return "XR_TYPE_FRAME_WAIT_INFO";
++case 35:return "XR_TYPE_COMPOSITION_LAYER_PROJECTION";
++case 36:return "XR_TYPE_COMPOSITION_LAYER_QUAD";
++case 37:return "XR_TYPE_REFERENCE_SPACE_CREATE_INFO";
++case 38:return "XR_TYPE_ACTION_SPACE_CREATE_INFO";
++case 40:return "XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING";
++case 41:return "XR_TYPE_VIEW_CONFIGURATION_VIEW";
++case 42:return "XR_TYPE_SPACE_LOCATION";
++case 43:return "XR_TYPE_SPACE_VELOCITY";
++case 44:return "XR_TYPE_FRAME_STATE";
++case 45:return "XR_TYPE_VIEW_CONFIGURATION_PROPERTIES";
++case 46:return "XR_TYPE_FRAME_BEGIN_INFO";
++case 48:return "XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW";
++case 49:return "XR_TYPE_EVENT_DATA_EVENTS_LOST";
++case 51:return "XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING";
++case 52:return "XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED";
++case 53:return "XR_TYPE_INTERACTION_PROFILE_STATE";
++case 55:return "XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO";
++case 56:return "XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO";
++case 57:return "XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO";
++case 58:return "XR_TYPE_ACTION_STATE_GET_INFO";
++case 59:return "XR_TYPE_HAPTIC_ACTION_INFO";
++case 60:return "XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO";
++case 61:return "XR_TYPE_ACTIONS_SYNC_INFO";
++case 62:return "XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO";
++case 63:return "XR_TYPE_INPUT_SOURCE_LOCALIZED_NAME_GET_INFO";
++case 1000471000:return "XR_TYPE_SPACES_LOCATE_INFO";
++case 1000471001:return "XR_TYPE_SPACE_LOCATIONS";
++case 1000471002:return "XR_TYPE_SPACE_VELOCITIES";
++case 1000006000:return "XR_TYPE_COMPOSITION_LAYER_CUBE_KHR";
++case 1000008000:return "XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR";
++case 1000010000:return "XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR";
++case 1000014000:return "XR_TYPE_VULKAN_SWAPCHAIN_FORMAT_LIST_CREATE_INFO_KHR";
++case 1000015000:return "XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT";
++case 1000017000:return "XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR";
++case 1000018000:return "XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR";
++case 1000019000:return "XR_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT";
++case 1000019001:return "XR_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT";
++case 1000019002:return "XR_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT";
++case 1000019003:return "XR_TYPE_DEBUG_UTILS_LABEL_EXT";
++case 1000023000:return "XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR";
++case 1000023001:return "XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR";
++case 1000023002:return "XR_TYPE_GRAPHICS_BINDING_OPENGL_XCB_KHR";
++case 1000023003:return "XR_TYPE_GRAPHICS_BINDING_OPENGL_WAYLAND_KHR";
++case 1000023004:return "XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR";
++case 1000023005:return "XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR";
++case 1000024001:return "XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR";
++case 1000024002:return "XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR";
++case 1000024003:return "XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR";
++case 1000025000:return "XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR";
++case 1000025001:return "XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR";
++case 1000025002:return "XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR";
++case 1000027000:return "XR_TYPE_GRAPHICS_BINDING_D3D11_KHR";
++case 1000027001:return "XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR";
++case 1000027002:return "XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR";
++case 1000028000:return "XR_TYPE_GRAPHICS_BINDING_D3D12_KHR";
++case 1000028001:return "XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR";
++case 1000028002:return "XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR";
++case 1000029000:return "XR_TYPE_GRAPHICS_BINDING_METAL_KHR";
++case 1000029001:return "XR_TYPE_SWAPCHAIN_IMAGE_METAL_KHR";
++case 1000029002:return "XR_TYPE_GRAPHICS_REQUIREMENTS_METAL_KHR";
++case 1000030000:return "XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT";
++case 1000030001:return "XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT";
++case 1000031000:return "XR_TYPE_VISIBILITY_MASK_KHR";
++case 1000031001:return "XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR";
++case 1000033000:return "XR_TYPE_SESSION_CREATE_INFO_OVERLAY_EXTX";
++case 1000033003:return "XR_TYPE_EVENT_DATA_MAIN_SESSION_VISIBILITY_CHANGED_EXTX";
++case 1000034000:return "XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR";
++case 1000039000:return "XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_MSFT";
++case 1000039001:return "XR_TYPE_SPATIAL_ANCHOR_SPACE_CREATE_INFO_MSFT";
++case 1000040000:return "XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB";
++case 1000041001:return "XR_TYPE_COMPOSITION_LAYER_ALPHA_BLEND_FB";
++case 1000046000:return "XR_TYPE_VIEW_CONFIGURATION_DEPTH_RANGE_EXT";
++case 1000048004:return "XR_TYPE_GRAPHICS_BINDING_EGL_MNDX";
++case 1000049000:return "XR_TYPE_SPATIAL_GRAPH_NODE_SPACE_CREATE_INFO_MSFT";
++case 1000049001:return "XR_TYPE_SPATIAL_GRAPH_STATIC_NODE_BINDING_CREATE_INFO_MSFT";
++case 1000049002:return "XR_TYPE_SPATIAL_GRAPH_NODE_BINDING_PROPERTIES_GET_INFO_MSFT";
++case 1000049003:return "XR_TYPE_SPATIAL_GRAPH_NODE_BINDING_PROPERTIES_MSFT";
++case 1000051000:return "XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT";
++case 1000051001:return "XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT";
++case 1000051002:return "XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT";
++case 1000051003:return "XR_TYPE_HAND_JOINT_LOCATIONS_EXT";
++case 1000051004:return "XR_TYPE_HAND_JOINT_VELOCITIES_EXT";
++case 1000052000:return "XR_TYPE_SYSTEM_HAND_TRACKING_MESH_PROPERTIES_MSFT";
++case 1000052001:return "XR_TYPE_HAND_MESH_SPACE_CREATE_INFO_MSFT";
++case 1000052002:return "XR_TYPE_HAND_MESH_UPDATE_INFO_MSFT";
++case 1000052003:return "XR_TYPE_HAND_MESH_MSFT";
++case 1000052004:return "XR_TYPE_HAND_POSE_TYPE_INFO_MSFT";
++case 1000053000:return "XR_TYPE_SECONDARY_VIEW_CONFIGURATION_SESSION_BEGIN_INFO_MSFT";
++case 1000053001:return "XR_TYPE_SECONDARY_VIEW_CONFIGURATION_STATE_MSFT";
++case 1000053002:return "XR_TYPE_SECONDARY_VIEW_CONFIGURATION_FRAME_STATE_MSFT";
++case 1000053003:return "XR_TYPE_SECONDARY_VIEW_CONFIGURATION_FRAME_END_INFO_MSFT";
++case 1000053004:return "XR_TYPE_SECONDARY_VIEW_CONFIGURATION_LAYER_INFO_MSFT";
++case 1000053005:return "XR_TYPE_SECONDARY_VIEW_CONFIGURATION_SWAPCHAIN_CREATE_INFO_MSFT";
++case 1000055000:return "XR_TYPE_CONTROLLER_MODEL_KEY_STATE_MSFT";
++case 1000055001:return "XR_TYPE_CONTROLLER_MODEL_NODE_PROPERTIES_MSFT";
++case 1000055002:return "XR_TYPE_CONTROLLER_MODEL_PROPERTIES_MSFT";
++case 1000055003:return "XR_TYPE_CONTROLLER_MODEL_NODE_STATE_MSFT";
++case 1000055004:return "XR_TYPE_CONTROLLER_MODEL_STATE_MSFT";
++case 1000059000:return "XR_TYPE_VIEW_CONFIGURATION_VIEW_FOV_EPIC";
++case 1000063000:return "XR_TYPE_HOLOGRAPHIC_WINDOW_ATTACHMENT_MSFT";
++case 1000066000:return "XR_TYPE_COMPOSITION_LAYER_REPROJECTION_INFO_MSFT";
++case 1000066001:return "XR_TYPE_COMPOSITION_LAYER_REPROJECTION_PLANE_OVERRIDE_MSFT";
++case 1000070000:return "XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB";
++case 1000072000:return "XR_TYPE_COMPOSITION_LAYER_SECURE_CONTENT_FB";
++case 1000076001:return "XR_TYPE_BODY_TRACKER_CREATE_INFO_FB";
++case 1000076002:return "XR_TYPE_BODY_JOINTS_LOCATE_INFO_FB";
++case 1000076004:return "XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_FB";
++case 1000076005:return "XR_TYPE_BODY_JOINT_LOCATIONS_FB";
++case 1000076006:return "XR_TYPE_BODY_SKELETON_FB";
++case 1000078000:return "XR_TYPE_INTERACTION_PROFILE_DPAD_BINDING_EXT";
++case 1000079000:return "XR_TYPE_INTERACTION_PROFILE_ANALOG_THRESHOLD_VALVE";
++case 1000080000:return "XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT";
++case 1000089000:return "XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR";
++case 1000090000:return "XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR";
++case 1000090001:return "XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR";
++case 1000090003:return "XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR";
++case 1000091000:return "XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR";
++case 1000097000:return "XR_TYPE_SCENE_OBSERVER_CREATE_INFO_MSFT";
++case 1000097001:return "XR_TYPE_SCENE_CREATE_INFO_MSFT";
++case 1000097002:return "XR_TYPE_NEW_SCENE_COMPUTE_INFO_MSFT";
++case 1000097003:return "XR_TYPE_VISUAL_MESH_COMPUTE_LOD_INFO_MSFT";
++case 1000097004:return "XR_TYPE_SCENE_COMPONENTS_MSFT";
++case 1000097005:return "XR_TYPE_SCENE_COMPONENTS_GET_INFO_MSFT";
++case 1000097006:return "XR_TYPE_SCENE_COMPONENT_LOCATIONS_MSFT";
++case 1000097007:return "XR_TYPE_SCENE_COMPONENTS_LOCATE_INFO_MSFT";
++case 1000097008:return "XR_TYPE_SCENE_OBJECTS_MSFT";
++case 1000097009:return "XR_TYPE_SCENE_COMPONENT_PARENT_FILTER_INFO_MSFT";
++case 1000097010:return "XR_TYPE_SCENE_OBJECT_TYPES_FILTER_INFO_MSFT";
++case 1000097011:return "XR_TYPE_SCENE_PLANES_MSFT";
++case 1000097012:return "XR_TYPE_SCENE_PLANE_ALIGNMENT_FILTER_INFO_MSFT";
++case 1000097013:return "XR_TYPE_SCENE_MESHES_MSFT";
++case 1000097014:return "XR_TYPE_SCENE_MESH_BUFFERS_GET_INFO_MSFT";
++case 1000097015:return "XR_TYPE_SCENE_MESH_BUFFERS_MSFT";
++case 1000097016:return "XR_TYPE_SCENE_MESH_VERTEX_BUFFER_MSFT";
++case 1000097017:return "XR_TYPE_SCENE_MESH_INDICES_UINT32_MSFT";
++case 1000097018:return "XR_TYPE_SCENE_MESH_INDICES_UINT16_MSFT";
++case 1000098000:return "XR_TYPE_SERIALIZED_SCENE_FRAGMENT_DATA_GET_INFO_MSFT";
++case 1000098001:return "XR_TYPE_SCENE_DESERIALIZE_INFO_MSFT";
++case 1000101000:return "XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB";
++case 1000103000:return "XR_TYPE_VIVE_TRACKER_PATHS_HTCX";
++case 1000103001:return "XR_TYPE_EVENT_DATA_VIVE_TRACKER_CONNECTED_HTCX";
++case 1000104000:return "XR_TYPE_SYSTEM_FACIAL_TRACKING_PROPERTIES_HTC";
++case 1000104001:return "XR_TYPE_FACIAL_TRACKER_CREATE_INFO_HTC";
++case 1000104002:return "XR_TYPE_FACIAL_EXPRESSIONS_HTC";
++case 1000108000:return "XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB";
++case 1000110001:return "XR_TYPE_HAND_TRACKING_MESH_FB";
++case 1000110003:return "XR_TYPE_HAND_TRACKING_SCALE_FB";
++case 1000111001:return "XR_TYPE_HAND_TRACKING_AIM_STATE_FB";
++case 1000112000:return "XR_TYPE_HAND_TRACKING_CAPSULES_STATE_FB";
++case 1000113004:return "XR_TYPE_SYSTEM_SPATIAL_ENTITY_PROPERTIES_FB";
++case 1000113003:return "XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_FB";
++case 1000113007:return "XR_TYPE_SPACE_COMPONENT_STATUS_SET_INFO_FB";
++case 1000113001:return "XR_TYPE_SPACE_COMPONENT_STATUS_FB";
++case 1000113005:return "XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB";
++case 1000113006:return "XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB";
++case 1000114000:return "XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB";
++case 1000114001:return "XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB";
++case 1000114002:return "XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB";
++case 1000115000:return "XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB";
++case 1000116009:return "XR_TYPE_KEYBOARD_SPACE_CREATE_INFO_FB";
++case 1000116004:return "XR_TYPE_KEYBOARD_TRACKING_QUERY_FB";
++case 1000116002:return "XR_TYPE_SYSTEM_KEYBOARD_TRACKING_PROPERTIES_FB";
++case 1000117001:return "XR_TYPE_TRIANGLE_MESH_CREATE_INFO_FB";
++case 1000118000:return "XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB";
++case 1000118001:return "XR_TYPE_PASSTHROUGH_CREATE_INFO_FB";
++case 1000118002:return "XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB";
++case 1000118003:return "XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB";
++case 1000118004:return "XR_TYPE_GEOMETRY_INSTANCE_CREATE_INFO_FB";
++case 1000118005:return "XR_TYPE_GEOMETRY_INSTANCE_TRANSFORM_FB";
++case 1000118006:return "XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB";
++case 1000118020:return "XR_TYPE_PASSTHROUGH_STYLE_FB";
++case 1000118021:return "XR_TYPE_PASSTHROUGH_COLOR_MAP_MONO_TO_RGBA_FB";
++case 1000118022:return "XR_TYPE_PASSTHROUGH_COLOR_MAP_MONO_TO_MONO_FB";
++case 1000118023:return "XR_TYPE_PASSTHROUGH_BRIGHTNESS_CONTRAST_SATURATION_FB";
++case 1000118030:return "XR_TYPE_EVENT_DATA_PASSTHROUGH_STATE_CHANGED_FB";
++case 1000119000:return "XR_TYPE_RENDER_MODEL_PATH_INFO_FB";
++case 1000119001:return "XR_TYPE_RENDER_MODEL_PROPERTIES_FB";
++case 1000119002:return "XR_TYPE_RENDER_MODEL_BUFFER_FB";
++case 1000119003:return "XR_TYPE_RENDER_MODEL_LOAD_INFO_FB";
++case 1000119004:return "XR_TYPE_SYSTEM_RENDER_MODEL_PROPERTIES_FB";
++case 1000119005:return "XR_TYPE_RENDER_MODEL_CAPABILITIES_REQUEST_FB";
++case 1000120000:return "XR_TYPE_BINDING_MODIFICATIONS_KHR";
++case 1000121000:return "XR_TYPE_VIEW_LOCATE_FOVEATED_RENDERING_VARJO";
++case 1000121001:return "XR_TYPE_FOVEATED_VIEW_CONFIGURATION_VIEW_VARJO";
++case 1000121002:return "XR_TYPE_SYSTEM_FOVEATED_RENDERING_PROPERTIES_VARJO";
++case 1000122000:return "XR_TYPE_COMPOSITION_LAYER_DEPTH_TEST_VARJO";
++case 1000124000:return "XR_TYPE_SYSTEM_MARKER_TRACKING_PROPERTIES_VARJO";
++case 1000124001:return "XR_TYPE_EVENT_DATA_MARKER_TRACKING_UPDATE_VARJO";
++case 1000124002:return "XR_TYPE_MARKER_SPACE_CREATE_INFO_VARJO";
++case 1000135000:return "XR_TYPE_FRAME_END_INFO_ML";
++case 1000136000:return "XR_TYPE_GLOBAL_DIMMER_FRAME_END_INFO_ML";
++case 1000137000:return "XR_TYPE_COORDINATE_SPACE_CREATE_INFO_ML";
++case 1000138000:return "XR_TYPE_SYSTEM_MARKER_UNDERSTANDING_PROPERTIES_ML";
++case 1000138001:return "XR_TYPE_MARKER_DETECTOR_CREATE_INFO_ML";
++case 1000138002:return "XR_TYPE_MARKER_DETECTOR_ARUCO_INFO_ML";
++case 1000138003:return "XR_TYPE_MARKER_DETECTOR_SIZE_INFO_ML";
++case 1000138004:return "XR_TYPE_MARKER_DETECTOR_APRIL_TAG_INFO_ML";
++case 1000138005:return "XR_TYPE_MARKER_DETECTOR_CUSTOM_PROFILE_INFO_ML";
++case 1000138006:return "XR_TYPE_MARKER_DETECTOR_SNAPSHOT_INFO_ML";
++case 1000138007:return "XR_TYPE_MARKER_DETECTOR_STATE_ML";
++case 1000138008:return "XR_TYPE_MARKER_SPACE_CREATE_INFO_ML";
++case 1000139000:return "XR_TYPE_LOCALIZATION_MAP_ML";
++case 1000139001:return "XR_TYPE_EVENT_DATA_LOCALIZATION_CHANGED_ML";
++case 1000139002:return "XR_TYPE_MAP_LOCALIZATION_REQUEST_INFO_ML";
++case 1000139003:return "XR_TYPE_LOCALIZATION_MAP_IMPORT_INFO_ML";
++case 1000139004:return "XR_TYPE_LOCALIZATION_ENABLE_EVENTS_INFO_ML";
++case 1000140000:return "XR_TYPE_SPATIAL_ANCHORS_CREATE_INFO_FROM_POSE_ML";
++case 1000140001:return "XR_TYPE_CREATE_SPATIAL_ANCHORS_COMPLETION_ML";
++case 1000140002:return "XR_TYPE_SPATIAL_ANCHOR_STATE_ML";
++case 1000141000:return "XR_TYPE_SPATIAL_ANCHORS_CREATE_STORAGE_INFO_ML";
++case 1000141001:return "XR_TYPE_SPATIAL_ANCHORS_QUERY_INFO_RADIUS_ML";
++case 1000141002:return "XR_TYPE_SPATIAL_ANCHORS_QUERY_COMPLETION_ML";
++case 1000141003:return "XR_TYPE_SPATIAL_ANCHORS_CREATE_INFO_FROM_UUIDS_ML";
++case 1000141004:return "XR_TYPE_SPATIAL_ANCHORS_PUBLISH_INFO_ML";
++case 1000141005:return "XR_TYPE_SPATIAL_ANCHORS_PUBLISH_COMPLETION_ML";
++case 1000141006:return "XR_TYPE_SPATIAL_ANCHORS_DELETE_INFO_ML";
++case 1000141007:return "XR_TYPE_SPATIAL_ANCHORS_DELETE_COMPLETION_ML";
++case 1000141008:return "XR_TYPE_SPATIAL_ANCHORS_UPDATE_EXPIRATION_INFO_ML";
++case 1000141009:return "XR_TYPE_SPATIAL_ANCHORS_UPDATE_EXPIRATION_COMPLETION_ML";
++case 1000141010:return "XR_TYPE_SPATIAL_ANCHORS_PUBLISH_COMPLETION_DETAILS_ML";
++case 1000141011:return "XR_TYPE_SPATIAL_ANCHORS_DELETE_COMPLETION_DETAILS_ML";
++case 1000141012:return "XR_TYPE_SPATIAL_ANCHORS_UPDATE_EXPIRATION_COMPLETION_DETAILS_ML";
++case 1000472000:return "XR_TYPE_EVENT_DATA_HEADSET_FIT_CHANGED_ML";
++case 1000472001:return "XR_TYPE_EVENT_DATA_EYE_CALIBRATION_CHANGED_ML";
++case 1000472002:return "XR_TYPE_USER_CALIBRATION_ENABLE_EVENTS_INFO_ML";
++case 1000142000:return "XR_TYPE_SPATIAL_ANCHOR_PERSISTENCE_INFO_MSFT";
++case 1000142001:return "XR_TYPE_SPATIAL_ANCHOR_FROM_PERSISTED_ANCHOR_CREATE_INFO_MSFT";
++case 1000147000:return "XR_TYPE_SCENE_MARKERS_MSFT";
++case 1000147001:return "XR_TYPE_SCENE_MARKER_TYPE_FILTER_MSFT";
++case 1000147002:return "XR_TYPE_SCENE_MARKER_QR_CODES_MSFT";
++case 1000156001:return "XR_TYPE_SPACE_QUERY_INFO_FB";
++case 1000156002:return "XR_TYPE_SPACE_QUERY_RESULTS_FB";
++case 1000156003:return "XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB";
++case 1000156054:return "XR_TYPE_SPACE_UUID_FILTER_INFO_FB";
++case 1000156052:return "XR_TYPE_SPACE_COMPONENT_FILTER_INFO_FB";
++case 1000156103:return "XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB";
++case 1000156104:return "XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB";
++case 1000158000:return "XR_TYPE_SPACE_SAVE_INFO_FB";
++case 1000158001:return "XR_TYPE_SPACE_ERASE_INFO_FB";
++case 1000158106:return "XR_TYPE_EVENT_DATA_SPACE_SAVE_COMPLETE_FB";
++case 1000158107:return "XR_TYPE_EVENT_DATA_SPACE_ERASE_COMPLETE_FB";
++case 1000160000:return "XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB";
++case 1000161000:return "XR_TYPE_SWAPCHAIN_STATE_ANDROID_SURFACE_DIMENSIONS_FB";
++case 1000162000:return "XR_TYPE_SWAPCHAIN_STATE_SAMPLER_OPENGL_ES_FB";
++case 1000163000:return "XR_TYPE_SWAPCHAIN_STATE_SAMPLER_VULKAN_FB";
++case 1000169001:return "XR_TYPE_SPACE_SHARE_INFO_FB";
++case 1000169002:return "XR_TYPE_EVENT_DATA_SPACE_SHARE_COMPLETE_FB";
++case 1000171000:return "XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB";
++case 1000171001:return "XR_TYPE_SYSTEM_SPACE_WARP_PROPERTIES_FB";
++case 1000173001:return "XR_TYPE_HAPTIC_AMPLITUDE_ENVELOPE_VIBRATION_FB";
++case 1000175000:return "XR_TYPE_SEMANTIC_LABELS_FB";
++case 1000175001:return "XR_TYPE_ROOM_LAYOUT_FB";
++case 1000175002:return "XR_TYPE_BOUNDARY_2D_FB";
++case 1000175010:return "XR_TYPE_SEMANTIC_LABELS_SUPPORT_INFO_FB";
++case 1000196000:return "XR_TYPE_DIGITAL_LENS_CONTROL_ALMALENCE";
++case 1000198001:return "XR_TYPE_EVENT_DATA_SCENE_CAPTURE_COMPLETE_FB";
++case 1000198050:return "XR_TYPE_SCENE_CAPTURE_REQUEST_INFO_FB";
++case 1000199000:return "XR_TYPE_SPACE_CONTAINER_FB";
++case 1000200000:return "XR_TYPE_FOVEATION_EYE_TRACKED_PROFILE_CREATE_INFO_META";
++case 1000200001:return "XR_TYPE_FOVEATION_EYE_TRACKED_STATE_META";
++case 1000200002:return "XR_TYPE_SYSTEM_FOVEATION_EYE_TRACKED_PROPERTIES_META";
++case 1000201004:return "XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES_FB";
++case 1000201005:return "XR_TYPE_FACE_TRACKER_CREATE_INFO_FB";
++case 1000201002:return "XR_TYPE_FACE_EXPRESSION_INFO_FB";
++case 1000201006:return "XR_TYPE_FACE_EXPRESSION_WEIGHTS_FB";
++case 1000202001:return "XR_TYPE_EYE_TRACKER_CREATE_INFO_FB";
++case 1000202002:return "XR_TYPE_EYE_GAZES_INFO_FB";
++case 1000202003:return "XR_TYPE_EYE_GAZES_FB";
++case 1000202004:return "XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_FB";
++case 1000203002:return "XR_TYPE_PASSTHROUGH_KEYBOARD_HANDS_INTENSITY_FB";
++case 1000204000:return "XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB";
++case 1000209001:return "XR_TYPE_HAPTIC_PCM_VIBRATION_FB";
++case 1000209002:return "XR_TYPE_DEVICE_PCM_SAMPLE_RATE_STATE_FB";
++case 1000211000:return "XR_TYPE_FRAME_SYNTHESIS_INFO_EXT";
++case 1000211001:return "XR_TYPE_FRAME_SYNTHESIS_CONFIG_VIEW_EXT";
++case 1000212000:return "XR_TYPE_COMPOSITION_LAYER_DEPTH_TEST_FB";
++case 1000216000:return "XR_TYPE_LOCAL_DIMMING_FRAME_END_INFO_META";
++case 1000217000:return "XR_TYPE_PASSTHROUGH_PREFERENCES_META";
++case 1000219001:return "XR_TYPE_SYSTEM_VIRTUAL_KEYBOARD_PROPERTIES_META";
++case 1000219002:return "XR_TYPE_VIRTUAL_KEYBOARD_CREATE_INFO_META";
++case 1000219003:return "XR_TYPE_VIRTUAL_KEYBOARD_SPACE_CREATE_INFO_META";
++case 1000219004:return "XR_TYPE_VIRTUAL_KEYBOARD_LOCATION_INFO_META";
++case 1000219005:return "XR_TYPE_VIRTUAL_KEYBOARD_MODEL_VISIBILITY_SET_INFO_META";
++case 1000219006:return "XR_TYPE_VIRTUAL_KEYBOARD_ANIMATION_STATE_META";
++case 1000219007:return "XR_TYPE_VIRTUAL_KEYBOARD_MODEL_ANIMATION_STATES_META";
++case 1000219009:return "XR_TYPE_VIRTUAL_KEYBOARD_TEXTURE_DATA_META";
++case 1000219010:return "XR_TYPE_VIRTUAL_KEYBOARD_INPUT_INFO_META";
++case 1000219011:return "XR_TYPE_VIRTUAL_KEYBOARD_TEXT_CONTEXT_CHANGE_INFO_META";
++case 1000219014:return "XR_TYPE_EVENT_DATA_VIRTUAL_KEYBOARD_COMMIT_TEXT_META";
++case 1000219015:return "XR_TYPE_EVENT_DATA_VIRTUAL_KEYBOARD_BACKSPACE_META";
++case 1000219016:return "XR_TYPE_EVENT_DATA_VIRTUAL_KEYBOARD_ENTER_META";
++case 1000219017:return "XR_TYPE_EVENT_DATA_VIRTUAL_KEYBOARD_SHOWN_META";
++case 1000219018:return "XR_TYPE_EVENT_DATA_VIRTUAL_KEYBOARD_HIDDEN_META";
++case 1000226000:return "XR_TYPE_EXTERNAL_CAMERA_OCULUS";
++case 1000227000:return "XR_TYPE_VULKAN_SWAPCHAIN_CREATE_INFO_META";
++case 1000232001:return "XR_TYPE_PERFORMANCE_METRICS_STATE_META";
++case 1000232002:return "XR_TYPE_PERFORMANCE_METRICS_COUNTER_META";
++case 1000238000:return "XR_TYPE_SPACE_LIST_SAVE_INFO_FB";
++case 1000238001:return "XR_TYPE_EVENT_DATA_SPACE_LIST_SAVE_COMPLETE_FB";
++case 1000241001:return "XR_TYPE_SPACE_USER_CREATE_INFO_FB";
++case 1000245000:return "XR_TYPE_SYSTEM_HEADSET_ID_PROPERTIES_META";
++case 1000247000:return "XR_TYPE_SYSTEM_SPACE_DISCOVERY_PROPERTIES_META";
++case 1000247001:return "XR_TYPE_SPACE_DISCOVERY_INFO_META";
++case 1000247003:return "XR_TYPE_SPACE_FILTER_UUID_META";
++case 1000247004:return "XR_TYPE_SPACE_FILTER_COMPONENT_META";
++case 1000247005:return "XR_TYPE_SPACE_DISCOVERY_RESULT_META";
++case 1000247006:return "XR_TYPE_SPACE_DISCOVERY_RESULTS_META";
++case 1000247007:return "XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_RESULTS_AVAILABLE_META";
++case 1000247008:return "XR_TYPE_EVENT_DATA_SPACE_DISCOVERY_COMPLETE_META";
++case 1000254000:return "XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_META";
++case 1000254001:return "XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_GET_INFO_META";
++case 1000259000:return "XR_TYPE_SYSTEM_SPACE_PERSISTENCE_PROPERTIES_META";
++case 1000259001:return "XR_TYPE_SPACES_SAVE_INFO_META";
++case 1000259002:return "XR_TYPE_EVENT_DATA_SPACES_SAVE_RESULT_META";
++case 1000259003:return "XR_TYPE_SPACES_ERASE_INFO_META";
++case 1000259004:return "XR_TYPE_EVENT_DATA_SPACES_ERASE_RESULT_META";
++case 1000266000:return "XR_TYPE_SYSTEM_PASSTHROUGH_COLOR_LUT_PROPERTIES_META";
++case 1000266001:return "XR_TYPE_PASSTHROUGH_COLOR_LUT_CREATE_INFO_META";
++case 1000266002:return "XR_TYPE_PASSTHROUGH_COLOR_LUT_UPDATE_INFO_META";
++case 1000266100:return "XR_TYPE_PASSTHROUGH_COLOR_MAP_LUT_META";
++case 1000266101:return "XR_TYPE_PASSTHROUGH_COLOR_MAP_INTERPOLATED_LUT_META";
++case 1000269001:return "XR_TYPE_SPACE_TRIANGLE_MESH_GET_INFO_META";
++case 1000269002:return "XR_TYPE_SPACE_TRIANGLE_MESH_META";
++case 1000274000:return "XR_TYPE_SYSTEM_PROPERTIES_BODY_TRACKING_FULL_BODY_META";
++case 1000282000:return "XR_TYPE_EVENT_DATA_PASSTHROUGH_LAYER_RESUMED_META";
++case 1000283002:return "XR_TYPE_BODY_TRACKING_CALIBRATION_INFO_META";
++case 1000283003:return "XR_TYPE_BODY_TRACKING_CALIBRATION_STATUS_META";
++case 1000283004:return "XR_TYPE_SYSTEM_PROPERTIES_BODY_TRACKING_CALIBRATION_META";
++case 1000284000:return "XR_TYPE_BODY_TRACKING_FIDELITY_STATUS_META";
++case 1000284001:return "XR_TYPE_SYSTEM_PROPERTIES_BODY_TRACKING_FIDELITY_META";
++case 1000287013:return "XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES2_FB";
++case 1000287014:return "XR_TYPE_FACE_TRACKER_CREATE_INFO2_FB";
++case 1000287015:return "XR_TYPE_FACE_EXPRESSION_INFO2_FB";
++case 1000287016:return "XR_TYPE_FACE_EXPRESSION_WEIGHTS2_FB";
++case 1000290000:return "XR_TYPE_SYSTEM_SPATIAL_ENTITY_SHARING_PROPERTIES_META";
++case 1000290001:return "XR_TYPE_SHARE_SPACES_INFO_META";
++case 1000290002:return "XR_TYPE_EVENT_DATA_SHARE_SPACES_COMPLETE_META";
++case 1000291000:return "XR_TYPE_ENVIRONMENT_DEPTH_PROVIDER_CREATE_INFO_META";
++case 1000291001:return "XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META";
++case 1000291002:return "XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_STATE_META";
++case 1000291003:return "XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_ACQUIRE_INFO_META";
++case 1000291004:return "XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META";
++case 1000291005:return "XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_META";
++case 1000291006:return "XR_TYPE_ENVIRONMENT_DEPTH_HAND_REMOVAL_SET_INFO_META";
++case 1000291007:return "XR_TYPE_SYSTEM_ENVIRONMENT_DEPTH_PROPERTIES_META";
++case 1000291008:return "XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_TIMESTAMP_META";
++case 1000300000:return "XR_TYPE_RENDER_MODEL_CREATE_INFO_EXT";
++case 1000300001:return "XR_TYPE_RENDER_MODEL_PROPERTIES_GET_INFO_EXT";
++case 1000300002:return "XR_TYPE_RENDER_MODEL_PROPERTIES_EXT";
++case 1000300003:return "XR_TYPE_RENDER_MODEL_SPACE_CREATE_INFO_EXT";
++case 1000300004:return "XR_TYPE_RENDER_MODEL_STATE_GET_INFO_EXT";
++case 1000300005:return "XR_TYPE_RENDER_MODEL_STATE_EXT";
++case 1000300006:return "XR_TYPE_RENDER_MODEL_ASSET_CREATE_INFO_EXT";
++case 1000300007:return "XR_TYPE_RENDER_MODEL_ASSET_DATA_GET_INFO_EXT";
++case 1000300008:return "XR_TYPE_RENDER_MODEL_ASSET_DATA_EXT";
++case 1000300009:return "XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_GET_INFO_EXT";
++case 1000300010:return "XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_EXT";
++case 1000301000:return "XR_TYPE_INTERACTION_RENDER_MODEL_IDS_ENUMERATE_INFO_EXT";
++case 1000301001:return "XR_TYPE_INTERACTION_RENDER_MODEL_SUBACTION_PATH_INFO_EXT";
++case 1000301002:return "XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT";
++case 1000301003:return "XR_TYPE_INTERACTION_RENDER_MODEL_TOP_LEVEL_USER_PATH_GET_INFO_EXT";
++case 1000317001:return "XR_TYPE_PASSTHROUGH_CREATE_INFO_HTC";
++case 1000317002:return "XR_TYPE_PASSTHROUGH_COLOR_HTC";
++case 1000317003:return "XR_TYPE_PASSTHROUGH_MESH_TRANSFORM_INFO_HTC";
++case 1000317004:return "XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_HTC";
++case 1000318000:return "XR_TYPE_FOVEATION_APPLY_INFO_HTC";
++case 1000318001:return "XR_TYPE_FOVEATION_DYNAMIC_MODE_INFO_HTC";
++case 1000318002:return "XR_TYPE_FOVEATION_CUSTOM_MODE_INFO_HTC";
++case 1000319000:return "XR_TYPE_SYSTEM_ANCHOR_PROPERTIES_HTC";
++case 1000319001:return "XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_HTC";
++case 1000320000:return "XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_HTC";
++case 1000320001:return "XR_TYPE_BODY_TRACKER_CREATE_INFO_HTC";
++case 1000320002:return "XR_TYPE_BODY_JOINTS_LOCATE_INFO_HTC";
++case 1000320003:return "XR_TYPE_BODY_JOINT_LOCATIONS_HTC";
++case 1000320004:return "XR_TYPE_BODY_SKELETON_HTC";
++case 1000373000:return "XR_TYPE_ACTIVE_ACTION_SET_PRIORITIES_EXT";
++case 1000375000:return "XR_TYPE_SYSTEM_FORCE_FEEDBACK_CURL_PROPERTIES_MNDX";
++case 1000375001:return "XR_TYPE_FORCE_FEEDBACK_CURL_APPLY_LOCATIONS_MNDX";
++case 1000385001:return "XR_TYPE_BODY_TRACKER_CREATE_INFO_BD";
++case 1000385002:return "XR_TYPE_BODY_JOINTS_LOCATE_INFO_BD";
++case 1000385003:return "XR_TYPE_BODY_JOINT_LOCATIONS_BD";
++case 1000385004:return "XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_BD";
++case 1000386001:return "XR_TYPE_SYSTEM_FACIAL_SIMULATION_PROPERTIES_BD";
++case 1000386002:return "XR_TYPE_FACE_TRACKER_CREATE_INFO_BD";
++case 1000386003:return "XR_TYPE_FACIAL_SIMULATION_DATA_GET_INFO_BD";
++case 1000386004:return "XR_TYPE_FACIAL_SIMULATION_DATA_BD";
++case 1000386005:return "XR_TYPE_LIP_EXPRESSION_DATA_BD";
++case 1000389000:return "XR_TYPE_SYSTEM_SPATIAL_SENSING_PROPERTIES_BD";
++case 1000389001:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_GET_INFO_BD";
++case 1000389002:return "XR_TYPE_SPATIAL_ENTITY_LOCATION_GET_INFO_BD";
++case 1000389003:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_LOCATION_BD";
++case 1000389004:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_SEMANTIC_BD";
++case 1000389005:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_BOUNDING_BOX_2D_BD";
++case 1000389006:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_POLYGON_BD";
++case 1000389007:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_BOUNDING_BOX_3D_BD";
++case 1000389008:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_TRIANGLE_MESH_BD";
++case 1000389009:return "XR_TYPE_SENSE_DATA_PROVIDER_CREATE_INFO_BD";
++case 1000389010:return "XR_TYPE_SENSE_DATA_PROVIDER_START_INFO_BD";
++case 1000389011:return "XR_TYPE_EVENT_DATA_SENSE_DATA_PROVIDER_STATE_CHANGED_BD";
++case 1000389012:return "XR_TYPE_EVENT_DATA_SENSE_DATA_UPDATED_BD";
++case 1000389013:return "XR_TYPE_SENSE_DATA_QUERY_INFO_BD";
++case 1000389014:return "XR_TYPE_SENSE_DATA_QUERY_COMPLETION_BD";
++case 1000389015:return "XR_TYPE_SENSE_DATA_FILTER_UUID_BD";
++case 1000389016:return "XR_TYPE_SENSE_DATA_FILTER_SEMANTIC_BD";
++case 1000389017:return "XR_TYPE_QUERIED_SENSE_DATA_GET_INFO_BD";
++case 1000389018:return "XR_TYPE_QUERIED_SENSE_DATA_BD";
++case 1000389019:return "XR_TYPE_SPATIAL_ENTITY_STATE_BD";
++case 1000389020:return "XR_TYPE_SPATIAL_ENTITY_ANCHOR_CREATE_INFO_BD";
++case 1000389021:return "XR_TYPE_ANCHOR_SPACE_CREATE_INFO_BD";
++case 1000389022:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_SPHERE_BD";
++case 1000390000:return "XR_TYPE_SYSTEM_SPATIAL_ANCHOR_PROPERTIES_BD";
++case 1000390001:return "XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_BD";
++case 1000390002:return "XR_TYPE_SPATIAL_ANCHOR_CREATE_COMPLETION_BD";
++case 1000390003:return "XR_TYPE_SPATIAL_ANCHOR_PERSIST_INFO_BD";
++case 1000390004:return "XR_TYPE_SPATIAL_ANCHOR_UNPERSIST_INFO_BD";
++case 1000391000:return "XR_TYPE_SYSTEM_SPATIAL_ANCHOR_SHARING_PROPERTIES_BD";
++case 1000391001:return "XR_TYPE_SPATIAL_ANCHOR_SHARE_INFO_BD";
++case 1000391002:return "XR_TYPE_SHARED_SPATIAL_ANCHOR_DOWNLOAD_INFO_BD";
++case 1000392000:return "XR_TYPE_SYSTEM_SPATIAL_SCENE_PROPERTIES_BD";
++case 1000392001:return "XR_TYPE_SCENE_CAPTURE_INFO_BD";
++case 1000393000:return "XR_TYPE_SYSTEM_SPATIAL_MESH_PROPERTIES_BD";
++case 1000393001:return "XR_TYPE_SENSE_DATA_PROVIDER_CREATE_INFO_SPATIAL_MESH_BD";
++case 1000394001:return "XR_TYPE_FUTURE_POLL_RESULT_PROGRESS_BD";
++case 1000395001:return "XR_TYPE_BODY_TRACKING_POSTURE_DATA_BD";
++case 1000395002:return "XR_TYPE_BODY_JOINT_VELOCITIES_BD";
++case 1000395003:return "XR_TYPE_BODY_JOINT_ACCELERATIONS_BD";
++case 1000395004:return "XR_TYPE_BODY_TRACKING_STATE_BD";
++case 1000396000:return "XR_TYPE_SYSTEM_SPATIAL_PLANE_PROPERTIES_BD";
++case 1000396001:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_PLANE_ORIENTATION_BD";
++case 1000396002:return "XR_TYPE_SENSE_DATA_FILTER_PLANE_ORIENTATION_BD";
++case 1000397000:return "XR_TYPE_SYSTEM_LIGHT_ESTIMATION_PROPERTIES_BD";
++case 1000397001:return "XR_TYPE_SENSE_DATA_PROVIDER_CREATE_INFO_LIGHT_ESTIMATION_BD";
++case 1000397002:return "XR_TYPE_ENVIRONMENT_TEXTURE_CREATE_CONFIG_INFO_BD";
++case 1000397003:return "XR_TYPE_LIGHT_ESTIMATION_DATA_ENVIRONMENT_TEXTURE_RAW_BD";
++case 1000397005:return "XR_TYPE_LIGHT_ESTIMATION_DATA_SPHERICAL_HARMONICS_BD";
++case 1000397006:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_LIGHT_ESTIMATION_BD";
++case 1000409000:return "XR_TYPE_SPATIAL_AUDIO_RENDERER_CREATE_INFO_BD";
++case 1000409001:return "XR_TYPE_AUDIO_BUFFER_BD";
++case 1000409003:return "XR_TYPE_SOUND_OBJECT_DIRECTIVITY_CARDIOID_BD";
++case 1000409004:return "XR_TYPE_SOUND_OBJECT_SHAPE_SPHERE_BD";
++case 1000409005:return "XR_TYPE_SOUND_OBJECT_DISTANCE_ATTENUATION_BD";
++case 1000409006:return "XR_TYPE_SOUND_OBJECT_DISTANCE_ATTENUATION_CURVE_BD";
++case 1000409007:return "XR_TYPE_SOUND_OBJECT_CONFIG_BD";
++case 1000409008:return "XR_TYPE_SOUND_FIELD_CONFIG_BD";
++case 1000409009:return "XR_TYPE_SOUND_FIELD_CHANNEL_DEFINITION_SURROUND_BD";
++case 1000409010:return "XR_TYPE_SOUND_FIELD_CHANNEL_DEFINITION_AMBIX_BD";
++case 1000409011:return "XR_TYPE_SOUND_FIELD_CHANNEL_DEFINITION_FUMA_BD";
++case 1000409012:return "XR_TYPE_SOUND_TRIANGLE_MESH_BD";
++case 1000409013:return "XR_TYPE_SOUND_OBSTACLE_CONFIG_BD";
++case 1000409014:return "XR_TYPE_SOUND_OBSTACLE_MATERIAL_CONFIG_BD";
++case 1000428000:return "XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT";
++case 1000428001:return "XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT";
++case 1000429001:return "XR_TYPE_PLANE_DETECTOR_CREATE_INFO_EXT";
++case 1000429002:return "XR_TYPE_PLANE_DETECTOR_BEGIN_INFO_EXT";
++case 1000429003:return "XR_TYPE_PLANE_DETECTOR_GET_INFO_EXT";
++case 1000429004:return "XR_TYPE_PLANE_DETECTOR_LOCATIONS_EXT";
++case 1000429005:return "XR_TYPE_PLANE_DETECTOR_LOCATION_EXT";
++case 1000429006:return "XR_TYPE_PLANE_DETECTOR_POLYGON_BUFFER_EXT";
++case 1000429007:return "XR_TYPE_SYSTEM_PLANE_DETECTION_PROPERTIES_EXT";
++case 1000455000:return "XR_TYPE_TRACKABLE_GET_INFO_ANDROID";
++case 1000455001:return "XR_TYPE_ANCHOR_SPACE_CREATE_INFO_ANDROID";
++case 1000455003:return "XR_TYPE_TRACKABLE_PLANE_ANDROID";
++case 1000455004:return "XR_TYPE_TRACKABLE_TRACKER_CREATE_INFO_ANDROID";
++case 1000455005:return "XR_TYPE_SYSTEM_TRACKABLES_PROPERTIES_ANDROID";
++case 1000456000:return "XR_TYPE_EYES_ANDROID";
++case 1000456001:return "XR_TYPE_EYE_TRACKER_CREATE_INFO_ANDROID";
++case 1000456002:return "XR_TYPE_EYES_GET_INFO_ANDROID";
++case 1000456004:return "XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_ANDROID";
++case 1000457001:return "XR_TYPE_PERSISTED_ANCHOR_SPACE_CREATE_INFO_ANDROID";
++case 1000457002:return "XR_TYPE_PERSISTED_ANCHOR_SPACE_INFO_ANDROID";
++case 1000457003:return "XR_TYPE_DEVICE_ANCHOR_PERSISTENCE_CREATE_INFO_ANDROID";
++case 1000457004:return "XR_TYPE_SYSTEM_DEVICE_ANCHOR_PERSISTENCE_PROPERTIES_ANDROID";
++case 1000458000:return "XR_TYPE_FACE_TRACKER_CREATE_INFO_ANDROID";
++case 1000458001:return "XR_TYPE_FACE_STATE_GET_INFO_ANDROID";
++case 1000458002:return "XR_TYPE_FACE_STATE_ANDROID";
++case 1000458003:return "XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES_ANDROID";
++case 1000460000:return "XR_TYPE_PASSTHROUGH_CAMERA_STATE_GET_INFO_ANDROID";
++case 1000460001:return "XR_TYPE_SYSTEM_PASSTHROUGH_CAMERA_STATE_PROPERTIES_ANDROID";
++case 1000461000:return "XR_TYPE_EVENT_DATA_RECOMMENDED_RESOLUTION_CHANGED_ANDROID";
++case 1000462000:return "XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_ANDROID";
++case 1000462001:return "XR_TYPE_PASSTHROUGH_LAYER_MESH_ANDROID";
++case 1000462002:return "XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_ANDROID";
++case 1000462003:return "XR_TYPE_SYSTEM_PASSTHROUGH_LAYER_PROPERTIES_ANDROID";
++case 1000463000:return "XR_TYPE_RAYCAST_INFO_ANDROID";
++case 1000463001:return "XR_TYPE_RAYCAST_HIT_RESULTS_ANDROID";
++case 1000465000:return "XR_TYPE_PERFORMANCE_METRICS_STATE_ANDROID";
++case 1000465001:return "XR_TYPE_PERFORMANCE_METRICS_COUNTER_ANDROID";
++case 1000466000:return "XR_TYPE_TRACKABLE_OBJECT_ANDROID";
++case 1000466001:return "XR_TYPE_TRACKABLE_OBJECT_CONFIGURATION_ANDROID";
++case 1000469000:return "XR_TYPE_FUTURE_CANCEL_INFO_EXT";
++case 1000469001:return "XR_TYPE_FUTURE_POLL_INFO_EXT";
++case 1000469002:return "XR_TYPE_FUTURE_COMPLETION_EXT";
++case 1000469003:return "XR_TYPE_FUTURE_POLL_RESULT_EXT";
++case 1000470000:return "XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT";
++case 1000470001:return "XR_TYPE_SYSTEM_USER_PRESENCE_PROPERTIES_EXT";
++case 1000473000:return "XR_TYPE_SYSTEM_NOTIFICATIONS_SET_INFO_ML";
++case 1000474001:return "XR_TYPE_WORLD_MESH_DETECTOR_CREATE_INFO_ML";
++case 1000474002:return "XR_TYPE_WORLD_MESH_STATE_REQUEST_INFO_ML";
++case 1000474003:return "XR_TYPE_WORLD_MESH_BLOCK_STATE_ML";
++case 1000474004:return "XR_TYPE_WORLD_MESH_STATE_REQUEST_COMPLETION_ML";
++case 1000474005:return "XR_TYPE_WORLD_MESH_BUFFER_RECOMMENDED_SIZE_INFO_ML";
++case 1000474006:return "XR_TYPE_WORLD_MESH_BUFFER_SIZE_ML";
++case 1000474007:return "XR_TYPE_WORLD_MESH_BUFFER_ML";
++case 1000474008:return "XR_TYPE_WORLD_MESH_BLOCK_REQUEST_ML";
++case 1000474009:return "XR_TYPE_WORLD_MESH_GET_INFO_ML";
++case 1000474010:return "XR_TYPE_WORLD_MESH_BLOCK_ML";
++case 1000474011:return "XR_TYPE_WORLD_MESH_REQUEST_COMPLETION_ML";
++case 1000474012:return "XR_TYPE_WORLD_MESH_REQUEST_COMPLETION_INFO_ML";
++case 1000482004:return "XR_TYPE_SYSTEM_FACIAL_EXPRESSION_PROPERTIES_ML";
++case 1000482005:return "XR_TYPE_FACIAL_EXPRESSION_CLIENT_CREATE_INFO_ML";
++case 1000482006:return "XR_TYPE_FACIAL_EXPRESSION_BLEND_SHAPE_GET_INFO_ML";
++case 1000482007:return "XR_TYPE_FACIAL_EXPRESSION_BLEND_SHAPE_PROPERTIES_ML";
++case 1000528000:return "XR_TYPE_SYSTEM_BOUNDARY_VISIBILITY_PROPERTIES_META";
++case 1000528001:return "XR_TYPE_EVENT_DATA_BOUNDARY_VISIBILITY_CHANGED_META";
++case 1000532001:return "XR_TYPE_SYSTEM_SIMULTANEOUS_HANDS_AND_CONTROLLERS_PROPERTIES_META";
++case 1000532002:return "XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_RESUME_INFO_META";
++case 1000532003:return "XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_PAUSE_INFO_META";
++case 1000541000:return "XR_TYPE_FACE_TRACKING_VISEMES_META";
++case 1000541001:return "XR_TYPE_SYSTEM_FACE_TRACKING_VISEMES_PROPERTIES_META";
++case 1000553000:return "XR_TYPE_ROOM_MESH_FACE_INDICES_META";
++case 1000553001:return "XR_TYPE_SPACE_ROOM_MESH_GET_INFO_META";
++case 1000553002:return "XR_TYPE_ROOM_MESH_META";
++case 1000571010:return "XR_TYPE_COLOCATION_DISCOVERY_START_INFO_META";
++case 1000571011:return "XR_TYPE_COLOCATION_DISCOVERY_STOP_INFO_META";
++case 1000571012:return "XR_TYPE_COLOCATION_ADVERTISEMENT_START_INFO_META";
++case 1000571013:return "XR_TYPE_COLOCATION_ADVERTISEMENT_STOP_INFO_META";
++case 1000571020:return "XR_TYPE_EVENT_DATA_START_COLOCATION_ADVERTISEMENT_COMPLETE_META";
++case 1000571021:return "XR_TYPE_EVENT_DATA_STOP_COLOCATION_ADVERTISEMENT_COMPLETE_META";
++case 1000571022:return "XR_TYPE_EVENT_DATA_COLOCATION_ADVERTISEMENT_COMPLETE_META";
++case 1000571023:return "XR_TYPE_EVENT_DATA_START_COLOCATION_DISCOVERY_COMPLETE_META";
++case 1000571024:return "XR_TYPE_EVENT_DATA_COLOCATION_DISCOVERY_RESULT_META";
++case 1000571025:return "XR_TYPE_EVENT_DATA_COLOCATION_DISCOVERY_COMPLETE_META";
++case 1000571026:return "XR_TYPE_EVENT_DATA_STOP_COLOCATION_DISCOVERY_COMPLETE_META";
++case 1000571030:return "XR_TYPE_SYSTEM_COLOCATION_DISCOVERY_PROPERTIES_META";
++case 1000572000:return "XR_TYPE_SHARE_SPACES_RECIPIENT_GROUPS_META";
++case 1000572001:return "XR_TYPE_SPACE_GROUP_UUID_FILTER_INFO_META";
++case 1000572100:return "XR_TYPE_SYSTEM_SPATIAL_ENTITY_GROUP_SHARING_PROPERTIES_META";
++case 1000592000:return "XR_TYPE_SYSTEM_ENVIRONMENT_RAYCAST_PROPERTIES_META";
++case 1000592001:return "XR_TYPE_ENVIRONMENT_RAYCASTER_CREATE_INFO_META";
++case 1000592002:return "XR_TYPE_ENVIRONMENT_RAYCASTER_CREATE_COMPLETION_META";
++case 1000592003:return "XR_TYPE_ENVIRONMENT_RAYCAST_HIT_GET_INFO_META";
++case 1000592004:return "XR_TYPE_ENVIRONMENT_RAYCAST_HIT_META";
++case 1000592005:return "XR_TYPE_ENVIRONMENT_RAYCAST_FILTER_DISTANCE_META";
++case 1000609000:return "XR_TYPE_TILE_PROPERTIES_META";
++case 1000609001:return "XR_TYPE_TILE_PROPERTIES_HINT_META";
++case 1000693000:return "XR_TYPE_HAND_TRACKING_UNEXTRAPOLATED_POSES_REQUEST_META";
++case 1000693001:return "XR_TYPE_HAND_TRACKING_UNEXTRAPOLATED_POSES_META";
++case 1000700000:return "XR_TYPE_LIGHT_ESTIMATOR_CREATE_INFO_ANDROID";
++case 1000700001:return "XR_TYPE_LIGHT_ESTIMATE_GET_INFO_ANDROID";
++case 1000700002:return "XR_TYPE_LIGHT_ESTIMATE_ANDROID";
++case 1000700003:return "XR_TYPE_DIRECTIONAL_LIGHT_ANDROID";
++case 1000700004:return "XR_TYPE_SPHERICAL_HARMONICS_ANDROID";
++case 1000700005:return "XR_TYPE_AMBIENT_LIGHT_ANDROID";
++case 1000700006:return "XR_TYPE_SYSTEM_LIGHT_ESTIMATION_PROPERTIES_ANDROID";
++case 1000701000:return "XR_TYPE_ANCHOR_SHARING_INFO_ANDROID";
++case 1000701001:return "XR_TYPE_ANCHOR_SHARING_TOKEN_ANDROID";
++case 1000701002:return "XR_TYPE_SYSTEM_ANCHOR_SHARING_EXPORT_PROPERTIES_ANDROID";
++case 1000707000:return "XR_TYPE_SYSTEM_MARKER_TRACKING_PROPERTIES_ANDROID";
++case 1000707001:return "XR_TYPE_TRACKABLE_MARKER_CONFIGURATION_ANDROID";
++case 1000707002:return "XR_TYPE_TRACKABLE_MARKER_ANDROID";
++case 1000708000:return "XR_TYPE_SYSTEM_QR_CODE_TRACKING_PROPERTIES_ANDROID";
++case 1000708001:return "XR_TYPE_TRACKABLE_QR_CODE_CONFIGURATION_ANDROID";
++case 1000708002:return "XR_TYPE_TRACKABLE_QR_CODE_ANDROID";
++case 1000709000:return "XR_TYPE_SYSTEM_IMAGE_TRACKING_PROPERTIES_ANDROID";
++case 1000709001:return "XR_TYPE_TRACKABLE_IMAGE_DATABASE_ENTRY_ANDROID";
++case 1000709002:return "XR_TYPE_TRACKABLE_IMAGE_DATABASE_CREATE_INFO_ANDROID";
++case 1000709003:return "XR_TYPE_CREATE_TRACKABLE_IMAGE_DATABASE_COMPLETION_ANDROID";
++case 1000709004:return "XR_TYPE_TRACKABLE_IMAGE_CONFIGURATION_ANDROID";
++case 1000709005:return "XR_TYPE_TRACKABLE_IMAGE_ANDROID";
++case 1000709006:return "XR_TYPE_EVENT_DATA_IMAGE_TRACKING_LOST_ANDROID";
++case 1000718000:return "XR_TYPE_SYSTEM_SCENE_MESHING_PROPERTIES_ANDROID";
++case 1000718001:return "XR_TYPE_SCENE_MESHING_TRACKER_CREATE_INFO_ANDROID";
++case 1000718002:return "XR_TYPE_SCENE_MESH_SNAPSHOT_CREATE_INFO_ANDROID";
++case 1000718003:return "XR_TYPE_SCENE_MESH_SNAPSHOT_CREATION_RESULT_ANDROID";
++case 1000718004:return "XR_TYPE_SCENE_SUBMESH_STATE_ANDROID";
++case 1000718005:return "XR_TYPE_SCENE_SUBMESH_DATA_ANDROID";
++case 1000740000:return "XR_TYPE_SPATIAL_CAPABILITY_COMPONENT_TYPES_EXT";
++case 1000740001:return "XR_TYPE_SPATIAL_CONTEXT_CREATE_INFO_EXT";
++case 1000740002:return "XR_TYPE_CREATE_SPATIAL_CONTEXT_COMPLETION_EXT";
++case 1000740003:return "XR_TYPE_SPATIAL_DISCOVERY_SNAPSHOT_CREATE_INFO_EXT";
++case 1000740004:return "XR_TYPE_CREATE_SPATIAL_DISCOVERY_SNAPSHOT_COMPLETION_INFO_EXT";
++case 1000740005:return "XR_TYPE_CREATE_SPATIAL_DISCOVERY_SNAPSHOT_COMPLETION_EXT";
++case 1000740006:return "XR_TYPE_SPATIAL_COMPONENT_DATA_QUERY_CONDITION_EXT";
++case 1000740007:return "XR_TYPE_SPATIAL_COMPONENT_DATA_QUERY_RESULT_EXT";
++case 1000740008:return "XR_TYPE_SPATIAL_BUFFER_GET_INFO_EXT";
++case 1000740009:return "XR_TYPE_SPATIAL_COMPONENT_BOUNDED_2D_LIST_EXT";
++case 1000740010:return "XR_TYPE_SPATIAL_COMPONENT_BOUNDED_3D_LIST_EXT";
++case 1000740011:return "XR_TYPE_SPATIAL_COMPONENT_PARENT_LIST_EXT";
++case 1000740012:return "XR_TYPE_SPATIAL_COMPONENT_MESH_3D_LIST_EXT";
++case 1000740013:return "XR_TYPE_SPATIAL_ENTITY_FROM_ID_CREATE_INFO_EXT";
++case 1000740014:return "XR_TYPE_SPATIAL_UPDATE_SNAPSHOT_CREATE_INFO_EXT";
++case 1000740015:return "XR_TYPE_EVENT_DATA_SPATIAL_DISCOVERY_RECOMMENDED_EXT";
++case 1000740016:return "XR_TYPE_SPATIAL_FILTER_TRACKING_STATE_EXT";
++case 1000741000:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_PLANE_TRACKING_EXT";
++case 1000741001:return "XR_TYPE_SPATIAL_COMPONENT_PLANE_ALIGNMENT_LIST_EXT";
++case 1000741002:return "XR_TYPE_SPATIAL_COMPONENT_MESH_2D_LIST_EXT";
++case 1000741003:return "XR_TYPE_SPATIAL_COMPONENT_POLYGON_2D_LIST_EXT";
++case 1000741004:return "XR_TYPE_SPATIAL_COMPONENT_PLANE_SEMANTIC_LABEL_LIST_EXT";
++case 1000742001:return "XR_TYPE_STATIONARY_REFERENCE_SPACE_GENERATION_ID_GET_INFO_EXT";
++case 1000742002:return "XR_TYPE_STATIONARY_REFERENCE_SPACE_GENERATION_ID_RESULT_EXT";
++case 1000743000:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_QR_CODE_EXT";
++case 1000743001:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_MICRO_QR_CODE_EXT";
++case 1000743002:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_ARUCO_MARKER_EXT";
++case 1000743003:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_APRIL_TAG_EXT";
++case 1000743004:return "XR_TYPE_SPATIAL_MARKER_SIZE_EXT";
++case 1000743005:return "XR_TYPE_SPATIAL_MARKER_STATIC_OPTIMIZATION_EXT";
++case 1000743006:return "XR_TYPE_SPATIAL_COMPONENT_MARKER_LIST_EXT";
++case 1000744000:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_OBJECT_TRACKING_EXT";
++case 1000744001:return "XR_TYPE_SPATIAL_COMPONENT_OBJECT_SEMANTIC_LABEL_LIST_EXT";
++case 1000744002:return "XR_TYPE_SPATIAL_FEATURE_OBJECT_SEMANTIC_LABEL_SUBSET_EXT";
++case 1000744003:return "XR_TYPE_SPATIAL_COMPONENT_KEYBOARD_SEMANTIC_LABEL_LIST_EXT";
++case 1000744004:return "XR_TYPE_SPATIAL_COMPONENT_MOUSE_SEMANTIC_LABEL_LIST_EXT";
++case 1000746000:return "XR_TYPE_SYSTEM_DYNAMIC_OBJECT_TRACKING_PROPERTIES_BD";
++case 1000746001:return "XR_TYPE_SENSE_DATA_PROVIDER_CREATE_INFO_DYNAMIC_OBJECT_BD";
++case 1000746002:return "XR_TYPE_SPATIAL_ENTITY_COMPONENT_DATA_DYNAMIC_OBJECT_BD";
++case 1000746003:return "XR_TYPE_DYNAMIC_OBJECT_DATA_BD";
++case 1000746004:return "XR_TYPE_SENSE_DATA_FILTER_DYNAMIC_OBJECT_TYPE_BD";
++case 1000747000:return "XR_TYPE_SYSTEM_DYNAMIC_OBJECT_KEYBOARD_PROPERTIES_BD";
++case 1000748000:return "XR_TYPE_SYSTEM_DYNAMIC_OBJECT_MOUSE_PROPERTIES_BD";
++case 1000755000:return "XR_TYPE_AVAILABLE_CAMERAS_ENUMERATE_INFO_BD";
++case 1000755001:return "XR_TYPE_CAMERA_PROPERTIES_GET_INFO_BD";
++case 1000755002:return "XR_TYPE_CAMERA_PROPERTIES_BD";
++case 1000755003:return "XR_TYPE_CAMERA_PROPERTY_FACING_BD";
++case 1000755004:return "XR_TYPE_CAMERA_PROPERTY_POSITION_BD";
++case 1000755005:return "XR_TYPE_CAMERA_PROPERTY_CAMERA_TYPE_BD";
++case 1000755006:return "XR_TYPE_CAMERA_SUPPORTED_CAPABILITIES_GET_INFO_BD";
++case 1000755007:return "XR_TYPE_CAMERA_SUPPORTED_CAPABILITIES_BD";
++case 1000755008:return "XR_TYPE_CAMERA_SUPPORTED_CAPABILITY_IMAGE_RESOLUTION_AND_FRAME_RATE_BD";
++case 1000755009:return "XR_TYPE_CAMERA_CAPABILITY_IMAGE_RESOLUTION_AND_FRAME_RATE_BD";
++case 1000755010:return "XR_TYPE_CAMERA_SUPPORTED_CAPABILITY_DATA_TRANSFER_TYPE_BD";
++case 1000755011:return "XR_TYPE_CAMERA_CAPABILITY_DATA_TRANSFER_TYPE_BD";
++case 1000755012:return "XR_TYPE_CAMERA_SUPPORTED_CAPABILITY_IMAGE_FORMAT_BD";
++case 1000755013:return "XR_TYPE_CAMERA_CAPABILITY_IMAGE_FORMAT_BD";
++case 1000755014:return "XR_TYPE_CAMERA_SUPPORTED_CAPABILITY_CAMERA_MODEL_BD";
++case 1000755015:return "XR_TYPE_CAMERA_CAPABILITY_CAMERA_MODEL_BD";
++case 1000755016:return "XR_TYPE_CAMERA_DEVICE_CREATE_INFO_BD";
++case 1000755017:return "XR_TYPE_CREATE_CAMERA_DEVICE_COMPLETION_BD";
++case 1000755018:return "XR_TYPE_CAMERA_CAPTURE_SESSION_CREATE_INFO_BD";
++case 1000755019:return "XR_TYPE_CREATE_CAMERA_CAPTURE_SESSION_COMPLETION_BD";
++case 1000755020:return "XR_TYPE_CAMERA_INTRINSICS_BD";
++case 1000755021:return "XR_TYPE_CAMERA_EXTRINSICS_BD";
++case 1000755022:return "XR_TYPE_CAMERA_CAPTURE_BEGIN_INFO_BD";
++case 1000755023:return "XR_TYPE_CAMERA_IMAGE_ACQUIRE_INFO_BD";
++case 1000755024:return "XR_TYPE_CAMERA_IMAGE_BD";
++case 1000755025:return "XR_TYPE_CAMERA_IMAGE_DATA_RAW_BUFFER_BD";
++case 1000755026:return "XR_TYPE_CAMERA_CAPABILITIES_BD";
++case 1000755027:return "XR_TYPE_CAMERA_CAPABILITY_TYPES_ENUMERATE_INFO_BD";
++case 1000755028:return "XR_TYPE_CAMERA_CAPABILITY_TYPES_BD";
++case 1000755029:return "XR_TYPE_CAMERA_PROPERTY_TYPES_ENUMERATE_INFO_BD";
++case 1000755030:return "XR_TYPE_CAMERA_PROPERTY_TYPES_BD";
++case 1000755031:return "XR_TYPE_AVAILABLE_CAMERA_BD";
++case 1000761000:return "XR_TYPE_SPATIAL_BOUNDS_SPHEREF_ANDROID";
++case 1000761001:return "XR_TYPE_SPATIAL_BOUNDS_BOXF_ANDROID";
++case 1000761002:return "XR_TYPE_SPATIAL_BOUNDS_FRUSTUMF_ANDROID";
++case 1000762000:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_ANCHOR_EXT";
++case 1000762001:return "XR_TYPE_SPATIAL_COMPONENT_ANCHOR_LIST_EXT";
++case 1000762002:return "XR_TYPE_SPATIAL_ANCHOR_CREATE_INFO_EXT";
++case 1000763000:return "XR_TYPE_SPATIAL_PERSISTENCE_CONTEXT_CREATE_INFO_EXT";
++case 1000763001:return "XR_TYPE_CREATE_SPATIAL_PERSISTENCE_CONTEXT_COMPLETION_EXT";
++case 1000763002:return "XR_TYPE_SPATIAL_CONTEXT_PERSISTENCE_CONFIG_EXT";
++case 1000763003:return "XR_TYPE_SPATIAL_DISCOVERY_PERSISTENCE_UUID_FILTER_EXT";
++case 1000763004:return "XR_TYPE_SPATIAL_COMPONENT_PERSISTENCE_LIST_EXT";
++case 1000775000:return "XR_TYPE_HAPTIC_PARAMETRIC_VIBRATION_EXT";
++case 1000775001:return "XR_TYPE_HAPTIC_PARAMETRIC_PROPERTIES_EXT";
++case 1000775002:return "XR_TYPE_SYSTEM_HAPTIC_PARAMETRIC_PROPERTIES_EXT";
++case 1000776000:return "XR_TYPE_COLOR_SPACES_ENUMERATE_INFO_SONY";
++case 1000776001:return "XR_TYPE_SWAPCHAIN_CREATE_INFO_COLOR_SPACE_SONY";
++case 1000777000:return "XR_TYPE_HDR_METADATA_SONY";
++case 1000781000:return "XR_TYPE_SPATIAL_ENTITY_PERSIST_INFO_EXT";
++case 1000781001:return "XR_TYPE_PERSIST_SPATIAL_ENTITY_COMPLETION_EXT";
++case 1000781002:return "XR_TYPE_SPATIAL_ENTITY_UNPERSIST_INFO_EXT";
++case 1000781003:return "XR_TYPE_UNPERSIST_SPATIAL_ENTITY_COMPLETION_EXT";
++case 1000782000:return "XR_TYPE_SPATIAL_REFERENCE_IMAGE_EXT";
++case 1000782001:return "XR_TYPE_SPATIAL_IMAGE_STATIC_OPTIMIZATION_EXT";
++case 1000782002:return "XR_TYPE_SPATIAL_IMAGE_SIZE_EXT";
++case 1000782003:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_IMAGE_TRACKING_EXT";
++case 1000782004:return "XR_TYPE_SPATIAL_IMAGE_TRACKING_DATABASE_CREATE_INFO_EXT";
++case 1000782005:return "XR_TYPE_SPATIAL_COMPONENT_IMAGE_2D_LIST_EXT";
++case 1000782006:return "XR_TYPE_CREATE_SPATIAL_IMAGE_TRACKING_DATABASE_COMPLETION_EXT";
++case 1000783000:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_MESH_TRACKING_EXT";
++case 1000783001:return "XR_TYPE_SPATIAL_FEATURE_TRACK_WATERTIGHT_MESH_EXT";
++case 1000783002:return "XR_TYPE_SPATIAL_COMPONENT_MESH_3D_NORMALS_LIST_EXT";
++case 1000783003:return "XR_TYPE_SPATIAL_COMPONENT_MESH_3D_VERTEX_SEMANTIC_LABELS_LIST_EXT";
++case 1000783004:return "XR_TYPE_SPATIAL_COMPONENT_MESH_3D_TRIANGLE_SEMANTIC_LABELS_LIST_EXT";
++case 1000785000:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_OBJECT_TRACKING_ANDROID";
++case 1000785001:return "XR_TYPE_SPATIAL_COMPONENT_OBJECT_SEMANTIC_LABEL_LIST_ANDROID";
++case 1000786000:return "XR_TYPE_SPATIAL_CAPABILITY_CONFIGURATION_DEPTH_RAYCAST_ANDROID";
++case 1000786001:return "XR_TYPE_SPATIAL_RAYCAST_INFO_ANDROID";
++case 1000786002:return "XR_TYPE_SPATIAL_COMPONENT_RAYCAST_RESULT_LIST_ANDROID";
++case 1000786003:return "XR_TYPE_SPATIAL_RAYCAST_SNAPSHOT_CREATE_INFO_ANDROID";
++case 1000787000:return "XR_TYPE_GOOGLE_CLOUD_AUTH_INFO_API_KEY_ANDROID";
++case 1000787001:return "XR_TYPE_GOOGLE_CLOUD_AUTH_INFO_TOKEN_ANDROID";
++case 1000787002:return "XR_TYPE_GOOGLE_CLOUD_AUTH_INFO_KEYLESS_ANDROID";
++case 1000787003:return "XR_TYPE_GOOGLE_CLOUD_AUTH_ERROR_RESULT_ANDROID";
++case 1000789000:return "XR_TYPE_SYSTEM_GEOSPATIAL_PROPERTIES_ANDROID";
++case 1000789001:return "XR_TYPE_GEOSPATIAL_TRACKER_CREATE_INFO_ANDROID";
++case 1000789002:return "XR_TYPE_EVENT_DATA_GEOSPATIAL_TRACKER_STATE_CHANGED_ANDROID";
++case 1000789003:return "XR_TYPE_GEOSPATIAL_POSE_FROM_POSE_LOCATE_INFO_ANDROID";
++case 1000789004:return "XR_TYPE_GEOSPATIAL_POSE_RESULT_ANDROID";
++case 1000789005:return "XR_TYPE_GEOSPATIAL_POSE_LOCATE_INFO_ANDROID";
++case 1000789006:return "XR_TYPE_VPS_AVAILABILITY_CHECK_COMPLETION_ANDROID";
++case 1000790000:return "XR_TYPE_SPATIAL_ANCHOR_PARENT_ANDROID";
++case 1000791001:return "XR_TYPE_SPATIAL_DISCOVERY_UNIQUE_ENTITIES_FILTER_ANDROID";
++case 1000791002:return "XR_TYPE_SPATIAL_COMPONENT_SUBSUMED_BY_LIST_ANDROID";
++case 1000795000:return "XR_TYPE_SPATIAL_ANCHOR_SPACE_FROM_ID_CREATE_INFO_ANDROID";
++case 1000797000:return "XR_TYPE_GEOSPATIAL_ANCHOR_CREATE_INFO_ANDROID";
++case 1000797001:return "XR_TYPE_SURFACE_ANCHOR_CREATE_INFO_ANDROID";
++case 1000797002:return "XR_TYPE_SURFACE_ANCHOR_CREATE_COMPLETION_ANDROID";
++case 1000797003:return "XR_TYPE_SYSTEM_GEOSPATIAL_ANCHOR_PROPERTIES_ANDROID";
++case 1000797004:return "XR_TYPE_GEOSPATIAL_TRACKER_ANCHOR_TRACKING_INFO_ANDROID";
++case 1000810000:return "XR_TYPE_SPATIAL_CONTAINER_CREATE_INFO_EXT";
++case 1000810001:return "XR_TYPE_SPATIAL_CONTAINER_SPACE_CREATE_INFO_EXT";
++case 1000810003:return "XR_TYPE_EVENT_DATA_SPATIAL_CONTAINER_CLOSED_EXT";
++case 1000810004:return "XR_TYPE_SYSTEM_SPATIAL_CONTAINER_PROPERTIES_EXT";
++case 1000810005:return "XR_TYPE_SPATIAL_CONTAINER_BOUNDS_EXT";
++case 1000810006:return "XR_TYPE_EVENT_DATA_SPATIAL_CONTAINER_BOUNDS_CHANGED_EXT";
++case 1000810007:return "XR_TYPE_SPATIAL_CONTAINER_BOUNDS_GET_INFO_EXT";
++case 1000810008:return "XR_TYPE_SPATIAL_CONTAINER_STATE_GET_INFO_EXT";
++case 1000810009:return "XR_TYPE_SPATIAL_CONTAINER_VISIBLE_REQUEST_INFO_EXT";
++case 1000810010:return "XR_TYPE_EVENT_DATA_SPATIAL_CONTAINER_VISIBLE_CHANGED_EXT";
++case 1000810011:return "XR_TYPE_EVENT_DATA_SPATIAL_CONTAINER_VISIBLE_REQUEST_DENIED_EXT";
++case 1000810012:return "XR_TYPE_EVENT_DATA_SPATIAL_CONTAINER_INTERACTABLE_CHANGED_EXT";
++case 1000810013:return "XR_TYPE_SPATIAL_CONTAINER_BOUNDS_MODE_REQUEST_INFO_EXT";
++case 1000810014:return "XR_TYPE_EVENT_DATA_SPATIAL_CONTAINER_BOUNDS_MODE_REQUEST_DENIED_EXT";
++case 1000810015:return "XR_TYPE_SPATIAL_CONTAINER_STATE_EXT";
++case 1000810016:return "XR_TYPE_SESSION_CREATE_INFO_SPATIAL_CONTAINERS_EXT";
++case 1000813000:return "XR_TYPE_SPATIAL_CONTAINER_VIEW_LOCATE_INFO_EXT";
++case 1000813001:return "XR_TYPE_SPATIAL_CONTAINER_VIEWS_LOCATE_INFO_EXT";
++case 1000813002:return "XR_TYPE_SPATIAL_CONTAINER_VIEW_STATE_EXT";
++case 1000813003:return "XR_TYPE_SPATIAL_CONTAINER_LAYER_EXT";
++case 1000813004:return "XR_TYPE_SPATIAL_CONTAINER_LAYER_FRAME_END_INFO_EXT";
++case 1000813005:return "XR_TYPE_SPATIAL_CONTAINER_BEGIN_INFO_EXT";
++case 1000813006:return "XR_TYPE_SPATIAL_CONTAINER_COMPOSITION_LAYER_VIEW_CONFIGURATION_EXT";
++case 1000813007:return "XR_TYPE_SPATIAL_CONTAINER_END_INFO_EXT";
++case 1000813008:return "XR_TYPE_SPATIAL_CONTAINER_LAYER_VOLUME_CLIPPING_EXT";
++case 1000836000:return "XR_TYPE_BATTERY_STATE_DISPLAY_EXT";
++case 1000838000:return "XR_TYPE_LOADER_INIT_INFO_PROPERTIES_EXT";
++case 1000839000:return "XR_TYPE_EVENT_DATA_VIEW_CONFIGURATION_VIEWS_CHANGED_EXT";
++case 1000842000:return "XR_TYPE_SPATIAL_FILTER_ARCHETYPE_EXT";
++case 1000869000:return "XR_TYPE_SPATIAL_COMPONENT_PLANE_SEMANTIC_LABEL2_LIST_EXT";
++case 1000869001:return "XR_TYPE_SPATIAL_FEATURE_PLANE_SEMANTIC_LABEL2_SUBSET_EXT";
++case 1000876000:return "XR_TYPE_SWAPCHAIN_FORMATS_ENUMERATE_INFO_EXT";
++case 1000877000:return "XR_TYPE_APP_CONSUMED_SWAPCHAIN_CREATE_INFO_EXT";
++case 1000877001:return "XR_TYPE_APP_CONSUMED_SWAPCHAIN_PROPERTIES_EXT";
++case 1000877002:return "XR_TYPE_APP_CONSUMED_SWAPCHAIN_IMAGE_ACQUIRE_INFO_EXT";
++case 1000877003:return "XR_TYPE_APP_CONSUMED_SWAPCHAIN_IMAGE_STATE_EXT";
++case 1000877004:return "XR_TYPE_APP_CONSUMED_SWAPCHAIN_IMAGE_RELEASE_INFO_EXT";
++}
++return nullptr;
++}
++}
+diff --git a/android-runtime/openxr_dispatch/foveation_types.h b/android-runtime/openxr_dispatch/foveation_types.h
+index 46dceef..6f468e7 100644
+--- a/android-runtime/openxr_dispatch/foveation_types.h
++++ b/android-runtime/openxr_dispatch/foveation_types.h
+@@ -2,7 +2,8 @@
+ // Standard OpenXR extension ABI declarations (Khronos, Apache-2.0 OR MIT).
+ // XR_FB_foveation, XR_FB_foveation_configuration, XR_FB_swapchain_update_state.
+ #include "openxr_minimal.h"
+-using XrFoveationProfileFB = struct XrFoveationProfileFB_T*;
++struct XrFoveationProfileFB_T;
++using XrFoveationProfileFB = REFRACT_XR_HANDLE(XrFoveationProfileFB_T);
+ using XrSwapchainStateFoveationFlagsFB = XrFlags64;
+ constexpr XrStructureType XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB = static_cast<XrStructureType>(1000114000);
+ constexpr XrStructureType XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB = static_cast<XrStructureType>(1000114001);
+diff --git a/android-runtime/openxr_dispatch/hand_tracking_types.h b/android-runtime/openxr_dispatch/hand_tracking_types.h
+index b80acfd..445c82c 100644
+--- a/android-runtime/openxr_dispatch/hand_tracking_types.h
++++ b/android-runtime/openxr_dispatch/hand_tracking_types.h
+@@ -1,7 +1,8 @@
+ #pragma once
+ // Standard OpenXR extension ABI declarations (Khronos, Apache-2.0 OR MIT).
+ #include "openxr_minimal.h"
+-using XrHandTrackerEXT = struct XrHandTrackerEXT_T*;
++struct XrHandTrackerEXT_T;
++using XrHandTrackerEXT = REFRACT_XR_HANDLE(XrHandTrackerEXT_T);
+ using XrSpaceVelocityFlags = uint64_t;
+ struct XrVector3f { float x, y, z; };
+ // Core XrSpaceVelocity (extends XrSpaceLocation); declared here beside the joint velocities.
+diff --git a/android-runtime/openxr_dispatch/openxr_minimal.h b/android-runtime/openxr_dispatch/openxr_minimal.h
+index ed51353..0a58a9b 100644
+--- a/android-runtime/openxr_dispatch/openxr_minimal.h
++++ b/android-runtime/openxr_dispatch/openxr_minimal.h
+@@ -11,8 +11,12 @@
+ #else
+ #define REFRACT_XR_EXPORT extern "C" __attribute__((visibility("default")))
+ #define XRAPI_ATTR
++#if defined(__arm__)
++#define XRAPI_CALL __attribute__((pcs("aapcs-vfp")))
++#else
+ #define XRAPI_CALL
+-#define XRAPI_PTR
++#endif
++#define XRAPI_PTR XRAPI_CALL
+ #endif
+ 
+ #define XR_MAKE_VERSION(major, minor, patch) \
+@@ -47,12 +51,17 @@ struct XrSwapchain_T;
+ struct XrActionSet_T;
+ struct XrAction_T;
+ 
+-using XrInstance = XrInstance_T*;
+-using XrSession = XrSession_T*;
+-using XrSpace = XrSpace_T*;
+-using XrSwapchain = XrSwapchain_T*;
+-using XrActionSet = XrActionSet_T*;
+-using XrAction = XrAction_T*;
++#if defined(__arm__)
++#define REFRACT_XR_HANDLE(object) uint64_t
++#else
++#define REFRACT_XR_HANDLE(object) object*
++#endif
++using XrInstance = REFRACT_XR_HANDLE(XrInstance_T);
++using XrSession = REFRACT_XR_HANDLE(XrSession_T);
++using XrSpace = REFRACT_XR_HANDLE(XrSpace_T);
++using XrSwapchain = REFRACT_XR_HANDLE(XrSwapchain_T);
++using XrActionSet = REFRACT_XR_HANDLE(XrActionSet_T);
++using XrAction = REFRACT_XR_HANDLE(XrAction_T);
+ 
+ enum XrResult : int32_t {
+     XR_SUCCESS = 0,
+diff --git a/android-runtime/passthrough.h b/android-runtime/passthrough.h
+new file mode 100644
+index 0000000..af59120
+--- /dev/null
++++ b/android-runtime/passthrough.h
+@@ -0,0 +1,23 @@
++#pragma once
++#include "openxr_dispatch/openxr_minimal.h"
++#include <atomic>
++#include <string_view>
++namespace refract::runtime::passthrough{
++constexpr int kSystem=1000118000,kSystem2=1000118006,kLayer=1000118003;
++struct System{int type;void* next;uint32_t supported;};
++struct System2{int type;void* next;uint64_t capabilities;};
++inline std::atomic<uint64_t> last{0x70617373};
++inline XrResult XRAPI_CALL create(XrSession,const void* info,uint64_t* out){
++if(!info||!out)return XR_ERROR_VALIDATION_FAILURE;
++*out=++last;
++return XR_SUCCESS;
++}
++inline XrResult XRAPI_CALL accept(uint64_t){return XR_SUCCESS;}
++inline XrResult XRAPI_CALL change(uint64_t,const void* value){return value?XR_SUCCESS:XR_ERROR_VALIDATION_FAILURE;}
++inline PFN_xrVoidFunction find(std::string_view n){
++for(auto s:{"xrCreatePassthroughFB","xrCreatePassthroughLayerFB","xrCreateGeometryInstanceFB"})if(n==s)return reinterpret_cast<PFN_xrVoidFunction>(create);
++for(auto s:{"xrDestroyPassthroughFB","xrPassthroughStartFB","xrPassthroughPauseFB","xrDestroyPassthroughLayerFB","xrPassthroughLayerPauseFB","xrPassthroughLayerResumeFB","xrDestroyGeometryInstanceFB"})if(n==s)return reinterpret_cast<PFN_xrVoidFunction>(accept);
++for(auto s:{"xrPassthroughLayerSetStyleFB","xrGeometryInstanceSetTransformFB"})if(n==s)return reinterpret_cast<PFN_xrVoidFunction>(change);
++return nullptr;
++}
++}
+diff --git a/android-runtime/properties32.cpp b/android-runtime/properties32.cpp
+new file mode 100644
+index 0000000..28b0245
+--- /dev/null
++++ b/android-runtime/properties32.cpp
+@@ -0,0 +1,32 @@
++#include <dlfcn.h>
++#include <sys/system_properties.h>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <string>
++extern "C" int __real___system_property_get(const char* name,char* value);
++static const std::map<std::string,std::string>& listed(){
++static const std::map<std::string,std::string> all=[]{
++std::map<std::string,std::string> m;
++Dl_info self{};
++if(!dladdr(reinterpret_cast<void*>(&listed),&self)||!self.dli_fname)return m;
++std::string path=self.dli_fname;
++path=path.substr(0,path.rfind('/')+1)+"apkvr.props";
++if(FILE* f=std::fopen(path.c_str(),"re")){
++char line[256];
++while(std::fgets(line,sizeof(line),f)){
++line[std::strcspn(line,"\r\n")]=0;
++if(char* e=std::strchr(line,'=')){*e=0;m[line]=e+1;}
++}
++std::fclose(f);
++}
++return m;
++}();
++return all;
++}
++extern "C" __attribute__((visibility("hidden"))) int __wrap___system_property_get(const char* name,char* value){
++auto i=listed().find(name);
++if(i==listed().end())return __real___system_property_get(name,value);
++std::snprintf(value,PROP_VALUE_MAX,"%s",i->second.c_str());
++return static_cast<int>(std::strlen(value));
++}
 diff --git a/android-runtime/quality.cpp b/android-runtime/quality.cpp
 new file mode 100644
 index 0000000..7fc1106
@@ -251,10 +1544,108 @@ index 0000000..7fc1106
 +namespace refract::runtime {void apply_quality(){}}
 +#endif
 diff --git a/android-runtime/session.cpp b/android-runtime/session.cpp
-index e06eb7c..3b6040e 100644
+index e06eb7c..1f31b5b 100644
 --- a/android-runtime/session.cpp
 +++ b/android-runtime/session.cpp
-@@ -2465,6 +2465,7 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
+@@ -9,6 +9,8 @@
+ #include "perf_stats.h"
+ #include "vulkan_backend.h"
+ #include "gles_share.h"
++#include "names.h"
++#include "passthrough.h"
+ #include "controller_input.h"
+ #include "openxr_dispatch/hand_tracking_types.h"
+ #include "openxr_dispatch/foveation_types.h"
+@@ -652,7 +654,7 @@ void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCrea
+                         vendor ? reinterpret_cast<const char*>(vendor) : "unknown",
+                         renderer ? reinterpret_cast<const char*>(renderer) : "unknown");
+     GLenum internalFormat = static_cast<GLenum>(createInfo.format);
+-    if (internalFormat != GL_RGBA8 && internalFormat != GL_SRGB8_ALPHA8) {
++    if (internalFormat != 0x88F0 && internalFormat != 0x81A6 && internalFormat != GL_RGBA8 && internalFormat != GL_SRGB8_ALPHA8) {
+         internalFormat = GL_RGBA8;
+     }
+ 
+@@ -1239,6 +1241,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+     static GLuint transportTexture = 0;
+     static uint32_t transportTextureWidth = 0;
+     static uint32_t transportTextureHeight = 0;
++    static int64_t transportFormat = 0;
+     static std::vector<uint8_t> payload;
+ 
+     GLint previousTexture = 0;
+@@ -1251,7 +1254,9 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+     }
+     if (transportTexture == 0 ||
+         transportTextureWidth != transportWidth ||
++        transportFormat != static_cast<int64_t>(sc.format) ||
+         transportTextureHeight != transportHeight) {
++        transportFormat = static_cast<int64_t>(sc.format);
+         if (transportTexture != 0) {
+             glDeleteTextures(1, &transportTexture);
+             transportTexture = 0;
+@@ -1265,7 +1270,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+         glTexImage2D(
+             GL_TEXTURE_2D,
+             0,
+-            GL_RGBA8,
++            sc.format == 0x8C43 ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+             static_cast<GLsizei>(transportWidth),
+             static_cast<GLsizei>(transportHeight),
+             0,
+@@ -1791,10 +1796,11 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart
+         uint32_t supportedCount = 0;
+         for (uint32_t i = 0; i < info.layerCount; ++i) {
+             const auto* layer = static_cast<const XrCompositionLayerBaseHeader*>(info.layers[i]);
+-            if (layer && layer->type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR) continue;
++            if (layer && layer->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION && layer->type != XR_TYPE_COMPOSITION_LAYER_QUAD) continue;
+             supported[supportedCount++] = info.layers[i];
+         }
+-        if (supportedCount != info.layerCount && supportedCount > 0) {
++        if (!supportedCount) return XR_SUCCESS;
++        if (supportedCount != info.layerCount) {
+ #if defined(__ANDROID__)
+             static bool reportedEquirectFallback = false;
+             if (!reportedEquirectFallback) {
+@@ -2148,6 +2154,7 @@ XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties_impl(
+         "XR_FB_foveation",
+         "XR_FB_foveation_configuration",
+         "XR_FB_swapchain_update_state",
++        "XR_FB_passthrough",
+         "XR_FB_composition_layer_image_layout",  // Honored for quad layers by the composite path.
+ #endif
+     };
+@@ -2253,10 +2260,30 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
+             // Capability is independent of whether the first asynchronous host
+             // packet has arrived or controllers are currently awake.
+             reinterpret_cast<XrSystemHandTrackingPropertiesEXT*>(next)->supportsHandTracking = 1;
++        if (static_cast<int>(next->type) == refract::runtime::passthrough::kSystem)
++            reinterpret_cast<refract::runtime::passthrough::System*>(next)->supported = 1;
++        if (static_cast<int>(next->type) == refract::runtime::passthrough::kSystem2)
++            reinterpret_cast<refract::runtime::passthrough::System2*>(next)->capabilities = 1;
+     }
+     return XR_SUCCESS;
+ }
+ 
++XrResult XRAPI_CALL xrResultToString_impl(XrInstance, XrResult value, char* buffer)
++{
++    if (!buffer) return XR_ERROR_VALIDATION_FAILURE;
++    if (const char* name = refract::runtime::result_name(value)) std::snprintf(buffer, 64, "%s", name);
++    else std::snprintf(buffer, 64, value < 0 ? "XR_UNKNOWN_FAILURE_%d" : "XR_UNKNOWN_SUCCESS_%d", static_cast<int>(value));
++    return XR_SUCCESS;
++}
++
++XrResult XRAPI_CALL xrStructureTypeToString_impl(XrInstance, XrStructureType value, char* buffer)
++{
++    if (!buffer) return XR_ERROR_VALIDATION_FAILURE;
++    if (const char* name = refract::runtime::structure_name(value)) std::snprintf(buffer, 64, "%s", name);
++    else std::snprintf(buffer, 64, "XR_UNKNOWN_STRUCTURE_TYPE_%d", static_cast<int>(value));
++    return XR_SUCCESS;
++}
++
+ XrResult XRAPI_CALL xrGetOpenGLESGraphicsRequirementsKHR_impl(
+     XrInstance instance,
+     XrSystemId systemId,
+@@ -2465,6 +2492,7 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
  {
      log_call("xrPollEvent");
      refract::runtime::apply_unity_quality();
@@ -262,7 +1653,48 @@ index e06eb7c..3b6040e 100644
      if (!is_valid_instance(instance)) {
          return XR_ERROR_HANDLE_INVALID;
      }
-@@ -3170,6 +3171,7 @@ XrResult XRAPI_CALL xrSyncActions_impl(XrSession session, const XrActionsSyncInf
+@@ -2590,8 +2618,10 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
+ 
+     const int64_t kFormats[] = {
+ #if defined(__ANDROID__)
+-        g_vulkanSession ? 43 : 0x8058,
+-        g_vulkanSession ? 37 : 0x8C43,
++        g_vulkanSession ? 43 : 0x8C43,
++        g_vulkanSession ? 37 : 0x8058,
++        0x88F0,
++        0x81A6,
+ #else
+         0x8058, // GL_RGBA8
+         0x8C43, // GL_SRGB8_ALPHA8
+@@ -2599,6 +2629,9 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
+     };
+ 
+     *formatCountOutput = static_cast<uint32_t>(sizeof(kFormats) / sizeof(kFormats[0]));
++#if defined(__ANDROID__)
++    if (g_vulkanSession) *formatCountOutput = 2;
++#endif
+     if (formatCapacityInput > 0 && formats != nullptr) {
+         const uint32_t count = formatCapacityInput < *formatCountOutput ? formatCapacityInput : *formatCountOutput;
+         for (uint32_t i = 0; i < count; ++i) {
+@@ -2905,7 +2938,7 @@ XrResult XRAPI_CALL xrCreateReferenceSpace_impl(
+         createInfo->referenceSpaceType, createInfo->poseInReferenceSpace.position.x,
+         createInfo->poseInReferenceSpace.position.y, createInfo->poseInReferenceSpace.position.z);
+ #endif
+-    if (*space == nullptr) {
++    if (*space == XrSpace{}) {
+         return XR_ERROR_OUT_OF_MEMORY;
+     }
+     return XR_SUCCESS;
+@@ -3074,7 +3107,7 @@ XrResult XRAPI_CALL xrCreateActionSpace_impl(
+         createInfo->poseInActionSpace.orientation.x, createInfo->poseInActionSpace.orientation.y,
+         createInfo->poseInActionSpace.orientation.z, createInfo->poseInActionSpace.orientation.w);
+ #endif
+-    if (*space == nullptr) {
++    if (*space == XrSpace{}) {
+         return XR_ERROR_OUT_OF_MEMORY;
+     }
+     return XR_SUCCESS;
+@@ -3170,6 +3203,7 @@ XrResult XRAPI_CALL xrSyncActions_impl(XrSession session, const XrActionsSyncInf
  {
      log_call("xrSyncActions");
      refract::runtime::apply_unity_quality();
@@ -270,8 +1702,250 @@ index e06eb7c..3b6040e 100644
      if (!is_valid_session(session)) {
          return XR_ERROR_HANDLE_INVALID;
      }
+@@ -3771,7 +3805,7 @@ XrResult XRAPI_CALL xrGetSwapchainStateFB_impl(XrSwapchain swapchain, XrSwapchai
+     if (state->type == XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB) {
+         auto* foveation = reinterpret_cast<XrSwapchainStateFoveationFB*>(state);
+         foveation->flags = 0;
+-        foveation->profile = nullptr;
++        foveation->profile = {};
+     }
+     // Other state types (sampler) are returned as the caller initialized them.
+     return XR_SUCCESS;
+@@ -3800,6 +3834,10 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
+         *function = cast_function(xrEnumerateDisplayRefreshRatesFB_impl);
+         return XR_SUCCESS;
+     }
++    if (auto stand = refract::runtime::passthrough::find(requested)) {
++        *function = stand;
++        return XR_SUCCESS;
++    }
+     if (requested == "xrGetDisplayRefreshRateFB") {
+         *function = cast_function(xrGetDisplayRefreshRateFB_impl);
+         return XR_SUCCESS;
+@@ -3863,6 +3901,10 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
+         *function = cast_function(xrGetSystem_impl);
+     } else if (requested == "xrGetSystemProperties") {
+         *function = cast_function(xrGetSystemProperties_impl);
++    } else if (requested == "xrResultToString") {
++        *function = cast_function(xrResultToString_impl);
++    } else if (requested == "xrStructureTypeToString") {
++        *function = cast_function(xrStructureTypeToString_impl);
+     } else if (requested == "xrGetOpenGLESGraphicsRequirementsKHR") {
+         *function = cast_function(xrGetOpenGLESGraphicsRequirementsKHR_impl);
+     } else if (requested == "xrGetVulkanGraphicsRequirementsKHR") {
+diff --git a/android-runtime/vrapi/vrapi_impl.cpp b/android-runtime/vrapi/vrapi_impl.cpp
+index 960b8ae..a615b4e 100644
+--- a/android-runtime/vrapi/vrapi_impl.cpp
++++ b/android-runtime/vrapi/vrapi_impl.cpp
+@@ -254,7 +254,7 @@ double to_seconds(XrTime time) { return time * 1e-9; }
+ }  // namespace
+ 
+ struct ovrTextureSwapChain {
+-    XrSwapchain xr = nullptr;  // Null for images the compositor never shows (depth, cube maps): app-owned GL textures.
++    XrSwapchain xr = {};
+     ovrTextureType type = VRAPI_TEXTURE_TYPE_2D;
+     int64_t format = 0;
+     int width = 0, height = 0, arraySize = 1, levels = 1;
+@@ -276,11 +276,11 @@ enum Hand { kLeft = 0, kRight = 1 };
+ constexpr ovrDeviceID kDeviceIds[2] = {0x100, 0x101};  // Left and right Touch controller.
+ 
+ struct Actions {
+-    XrActionSet set = nullptr;
++    XrActionSet set = {};
+     XrPath hands[2] = {};
+-    XrAction trigger = nullptr, squeeze = nullptr, stick = nullptr, stickClick = nullptr, stickTouch = nullptr,
+-             triggerTouch = nullptr, primary = nullptr, secondary = nullptr, primaryTouch = nullptr,
+-             secondaryTouch = nullptr, menu = nullptr, thumbrest = nullptr, aim = nullptr, haptic = nullptr;
++    XrAction trigger = {}, squeeze = {}, stick = {}, stickClick = {}, stickTouch = {},
++             triggerTouch = {}, primary = {}, secondary = {}, primaryTouch = {},
++             secondaryTouch = {}, menu = {}, thumbrest = {}, aim = {}, haptic = {};
+     XrSpace aimSpaces[2] = {};
+     double lastSync = 0;
+ };
+@@ -294,17 +294,17 @@ struct State {
+     void* runtimeLibrary = nullptr;
+     PFN_xrGetInstanceProcAddr getProcAddr = nullptr;
+     XrFunctions xr;
+-    XrInstance instance = nullptr;
++    XrInstance instance = {};
+     XrSystemId system = 0;
+     uint32_t eyeWidth = 1440, eyeHeight = 1584;
+     float halfFovX = 0.0f, halfFovY = 0.0f;
+ 
+     // Session.
+-    XrSession session = nullptr;
++    XrSession session = {};
+     XrSessionState sessionState = XR_SESSION_STATE_UNKNOWN;
+     EGLContext sessionContext = EGL_NO_CONTEXT;
+     ovrSystemCreateInfoVulkan vulkan{};
+-    XrSpace viewSpace = nullptr;
++    XrSpace viewSpace = {};
+     XrSpace spaces[8] = {};  // Indexed by ovrTrackingSpace.
+     ovrTrackingSpace trackingSpace = VRAPI_TRACKING_SPACE_LOCAL;
+     Actions actions;
+@@ -397,10 +397,24 @@ EGLBoolean compat_get_config_attrib(EGLDisplay display, EGLConfig config, EGLint
+ 
+ #if defined(__aarch64__)
+ constexpr uint32_t kJumpSlot = R_AARCH64_JUMP_SLOT, kGlobalData = R_AARCH64_GLOB_DAT;
++#elif defined(__arm__)
++constexpr uint32_t kJumpSlot = R_ARM_JUMP_SLOT, kGlobalData = R_ARM_GLOB_DAT;
+ #else
+ constexpr uint32_t kJumpSlot = R_X86_64_JUMP_SLOT, kGlobalData = R_X86_64_GLOB_DAT;
+ #endif
+ 
++#if defined(__LP64__)
++using Relocation = ElfW(Rela);
++constexpr int kTable = DT_RELA, kTableSize = DT_RELASZ;
++uint32_t relocation_type(const Relocation& r) { return ELF64_R_TYPE(r.r_info); }
++uint32_t relocation_symbol(const Relocation& r) { return ELF64_R_SYM(r.r_info); }
++#else
++using Relocation = ElfW(Rel);
++constexpr int kTable = DT_REL, kTableSize = DT_RELSZ;
++uint32_t relocation_type(const Relocation& r) { return ELF32_R_TYPE(r.r_info); }
++uint32_t relocation_symbol(const Relocation& r) { return ELF32_R_SYM(r.r_info); }
++#endif
++
+ // Points `library`'s imports of `symbol` (its GOT slots) at `replacement`. True if any slot changed.
+ bool redirect_import(const dl_phdr_info* info, const char* symbol, void* replacement) {
+     const ElfW(Dyn)* dynamic = nullptr;
+@@ -411,27 +425,27 @@ bool redirect_import(const dl_phdr_info* info, const char* symbol, void* replace
+     const auto at = [&](ElfW(Addr) address) { return address < info->dlpi_addr ? info->dlpi_addr + address : address; };
+     const ElfW(Sym)* symbols = nullptr;
+     const char* strings = nullptr;
+-    const ElfW(Rela)* tables[2] = {};
++    const Relocation* tables[2] = {};
+     size_t sizes[2] = {};
+     for (auto* entry = dynamic; entry->d_tag != DT_NULL; ++entry) {
+         switch (entry->d_tag) {
+         case DT_SYMTAB: symbols = reinterpret_cast<const ElfW(Sym)*>(at(entry->d_un.d_ptr)); break;
+         case DT_STRTAB: strings = reinterpret_cast<const char*>(at(entry->d_un.d_ptr)); break;
+-        case DT_JMPREL: tables[0] = reinterpret_cast<const ElfW(Rela)*>(at(entry->d_un.d_ptr)); break;
++        case DT_JMPREL: tables[0] = reinterpret_cast<const Relocation*>(at(entry->d_un.d_ptr)); break;
+         case DT_PLTRELSZ: sizes[0] = entry->d_un.d_val; break;
+-        case DT_RELA: tables[1] = reinterpret_cast<const ElfW(Rela)*>(at(entry->d_un.d_ptr)); break;
+-        case DT_RELASZ: sizes[1] = entry->d_un.d_val; break;
++        case kTable: tables[1] = reinterpret_cast<const Relocation*>(at(entry->d_un.d_ptr)); break;
++        case kTableSize: sizes[1] = entry->d_un.d_val; break;
+         }
+     }
+     if (!symbols || !strings) return false;
+     bool changed = false;
+     const long page = sysconf(_SC_PAGESIZE);
+     for (int t = 0; t < 2; ++t) {
+-        for (size_t i = 0; tables[t] && i < sizes[t] / sizeof(ElfW(Rela)); ++i) {
++        for (size_t i = 0; tables[t] && i < sizes[t] / sizeof(Relocation); ++i) {
+             const auto& relocation = tables[t][i];
+-            const uint32_t type = ELF64_R_TYPE(relocation.r_info);
++            const uint32_t type = relocation_type(relocation);
+             if ((type != kJumpSlot && type != kGlobalData) ||
+-                std::strcmp(strings + symbols[ELF64_R_SYM(relocation.r_info)].st_name, symbol) != 0) continue;
++                std::strcmp(strings + symbols[relocation_symbol(relocation)].st_name, symbol) != 0) continue;
+             auto* slot = reinterpret_cast<void**>(info->dlpi_addr + relocation.r_offset);
+             auto* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(slot) & ~static_cast<uintptr_t>(page - 1));
+             // The GOT is read-only after relocation (RELRO).
+@@ -499,12 +513,12 @@ void resolve_functions() {
+ bool create_instance() {
+     auto& s = state();
+     PFN_xrVoidFunction initializeLoader = nullptr;
+-    s.getProcAddr(nullptr, "xrInitializeLoaderKHR", &initializeLoader);
++    s.getProcAddr({}, "xrInitializeLoaderKHR", &initializeLoader);
+     if (initializeLoader) {
+         XrLoaderInitInfoAndroidKHR loaderInfo{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR, nullptr, s.java.Vm, s.activity};
+         reinterpret_cast<XrResult(XRAPI_PTR*)(const void*)>(initializeLoader)(&loaderInfo);
+     }
+-    s.getProcAddr(nullptr, "xrCreateInstance", &s.xr.xrCreateInstance);
++    s.getProcAddr({}, "xrCreateInstance", &s.xr.xrCreateInstance);
+     const bool vulkan = (s.graphicsApi & kVrApiGraphicsTypeMask) == VRAPI_GRAPHICS_API_TYPE_VULKAN;
+     const char* extensions[] = {"XR_KHR_android_create_instance", vulkan ? "XR_KHR_vulkan_enable" : "XR_KHR_opengl_es_enable",
+                                 "XR_FB_display_refresh_rate"};
+@@ -572,7 +586,7 @@ XrAction make_action(const char* name, XrActionType type) {
+     info.actionType = type;
+     info.countSubactionPaths = 2;
+     info.subactionPaths = a.hands;
+-    XrAction action = nullptr;
++    XrAction action = {};
+     ok(XR_CALL(xrCreateAction, a.set, &info, &action), name);
+     return action;
+ }
+@@ -638,7 +652,7 @@ void attach_actions() {
+ 
+ XrSpace reference_space(XrReferenceSpaceType type) {
+     XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO, nullptr, type, identity_pose()};
+-    XrSpace space = nullptr;
++    XrSpace space = {};
+     ok(XR_CALL(xrCreateReferenceSpace, state().session, &info, &space), "xrCreateReferenceSpace");
+     return space;
+ }
+@@ -684,7 +698,7 @@ bool ensure_session(EGLDisplay display, EGLContext context) {
+         s.sessionContext = context;
+         info.next = &gles;
+     }
+-    if (!ok(XR_CALL(xrCreateSession, s.instance, &info, &s.session), "xrCreateSession")) { s.session = nullptr; return false; }
++    if (!ok(XR_CALL(xrCreateSession, s.instance, &info, &s.session), "xrCreateSession")) { s.session = {}; return false; }
+     s.viewSpace = reference_space(XR_REFERENCE_SPACE_TYPE_VIEW);
+     s.spaces[VRAPI_TRACKING_SPACE_LOCAL] = reference_space(XR_REFERENCE_SPACE_TYPE_LOCAL);
+     s.spaces[VRAPI_TRACKING_SPACE_LOCAL_FLOOR] = reference_space(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
+@@ -705,17 +719,17 @@ void destroy_session() {
+     if (!s.session) return;
+     for (auto* chain : s.swapchains) {
+         if (chain->xr) XR_CALL(xrDestroySwapchain, chain->xr);
+-        chain->xr = nullptr;
++        chain->xr = {};
+     }
+     if (s.sessionState == XR_SESSION_STATE_FOCUSED || s.sessionState == XR_SESSION_STATE_VISIBLE ||
+         s.sessionState == XR_SESSION_STATE_SYNCHRONIZED) XR_CALL(xrEndSession, s.session);
+     XR_CALL(xrDestroySession, s.session);
+-    s.session = nullptr;
++    s.session = {};
+     s.sessionState = XR_SESSION_STATE_UNKNOWN;
+     s.sessionContext = EGL_NO_CONTEXT;
+-    s.viewSpace = nullptr;
+-    std::fill(std::begin(s.spaces), std::end(s.spaces), nullptr);
+-    s.actions.aimSpaces[0] = s.actions.aimSpaces[1] = nullptr;
++    s.viewSpace = {};
++    std::fill(std::begin(s.spaces), std::end(s.spaces), XrSpace{});
++    s.actions.aimSpaces[0] = s.actions.aimSpaces[1] = {};
+ }
+ 
+ XrSpace tracking_space() {
+@@ -897,7 +911,7 @@ ovrTextureSwapChain* create_swapchain(ovrTextureType type, int64_t format, int w
+             chain->length = std::min<uint32_t>(chain->length, count);
+             if (bufferCount >= 3) chain->length = count;
+         } else {
+-            chain->xr = nullptr;
++            chain->xr = {};
+         }
+     }
+     if (!chain->xr) {
+@@ -1262,7 +1276,7 @@ void Shutdown() {
+     LOGI("vrapi_Shutdown");
+     destroy_session();
+     if (s.instance) XR_CALL(xrDestroyInstance, s.instance);
+-    s.instance = nullptr;
++    s.instance = {};
+     s.actions = {};
+     s.initialized = false;
+ }
+@@ -1287,6 +1301,8 @@ float refresh_rate() {
+     return s.framePeriod > 0 ? static_cast<float>(1.0 / s.framePeriod) : 72.0f;
+ }
+ 
++float suggested_fov_degrees(bool horizontal);
++
+ int GetSystemPropertyInt(const ovrJava*, ovrSystemProperty property) {
+     auto& s = state();
+     switch (property) {
+@@ -1297,6 +1313,8 @@ int GetSystemPropertyInt(const ovrJava*, ovrSystemProperty property) {
+     case VRAPI_SYS_PROP_DISPLAY_REFRESH_RATE: return static_cast<int>(std::lround(refresh_rate()));
+     case VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_WIDTH: return static_cast<int>(s.eyeWidth);
+     case VRAPI_SYS_PROP_SUGGESTED_EYE_TEXTURE_HEIGHT: return static_cast<int>(s.eyeHeight);
++    case VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_X: return static_cast<int>(std::lround(suggested_fov_degrees(true)));
++    case VRAPI_SYS_PROP_SUGGESTED_EYE_FOV_DEGREES_Y: return static_cast<int>(std::lround(suggested_fov_degrees(false)));
+     case VRAPI_SYS_PROP_DEVICE_REGION: return 0;
+     case VRAPI_SYS_PROP_DOMINANT_HAND: return VRAPI_HAND_RIGHT;
+     case VRAPI_SYS_PROP_HAS_ORIENTATION_TRACKING:
 diff --git a/android-runtime/vulkan_backend.cpp b/android-runtime/vulkan_backend.cpp
-index 4b94b9c..f8b889a 100644
+index 4b94b9c..3685b25 100644
 --- a/android-runtime/vulkan_backend.cpp
 +++ b/android-runtime/vulkan_backend.cpp
 @@ -27,16 +27,16 @@ VkPhysicalDevice VulkanBackend::choose_device(VkInstance instance) {
@@ -296,6 +1970,48 @@ index 4b94b9c..f8b889a 100644
  }
  uint32_t VulkanBackend::memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
      VkPhysicalDeviceMemoryProperties props{};
+@@ -172,6 +172,17 @@ bool VulkanBackend::import_hardware_buffer(AHardwareBuffer* buffer, uint32_t wid
+     if (!finish()) { destroy_image(image, memory); image = VK_NULL_HANDLE; memory = VK_NULL_HANDLE; return false; }
+     return true;
+ }
++bool VulkanBackend::create_shared_image(uint32_t width, uint32_t height, VkImage& image, VkDeviceMemory& memory, VkImageCreateInfo& info) {
++    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    info.imageType = VK_IMAGE_TYPE_2D; info.format = VK_FORMAT_R8G8B8A8_UNORM; info.extent = {width, height, 1};
++    info.mipLevels = 1; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
++    info.tiling = VK_IMAGE_TILING_OPTIMAL; info.usage = usage;
++    if (allocate_image(image, memory, info.format, width, height, 1, usage, 0, 1)) return true;
++    destroy_image(image, memory);
++    image = VK_NULL_HANDLE; memory = VK_NULL_HANDLE;
++    return false;
++}
+ void VulkanBackend::destroy_image(VkImage image, VkDeviceMemory memory) {
+     if (!device_) return;
+     vkQueueWaitIdle(queue_);  // Export copies may still read it.
+diff --git a/android-runtime/vulkan_backend.h b/android-runtime/vulkan_backend.h
+index c663d79..131c9b6 100644
+--- a/android-runtime/vulkan_backend.h
++++ b/android-runtime/vulkan_backend.h
+@@ -65,6 +65,7 @@ public:
+     bool import_hardware_buffer(AHardwareBuffer* buffer, uint32_t width, uint32_t height, VkFormat format,
+                                 VkImage& image, VkDeviceMemory& memory);
+     void destroy_image(VkImage image, VkDeviceMemory memory);
++    bool create_shared_image(uint32_t width, uint32_t height, VkImage& image, VkDeviceMemory& memory, VkImageCreateInfo& info);
+     void shutdown();
+     XrResult create(VulkanSwapchain& sc, const XrSwapchainCreateInfo& info);
+     void destroy(VulkanSwapchain& sc);
+diff --git a/native/java/src/android/app/Activity.java b/native/java/src/android/app/Activity.java
+index a6220e2..1f54ee3 100644
+--- a/native/java/src/android/app/Activity.java
++++ b/native/java/src/android/app/Activity.java
+@@ -105,6 +105,7 @@ public class Activity extends android.view.ContextThemeWrapper {
+     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {}
+ 
+     public Window getWindow() { return mWindow; }
++    public android.view.LayoutInflater getLayoutInflater() { return android.view.LayoutInflater.from(this); }
+     public WindowManager getWindowManager() { return mWindow.getWindowManager(); }
+     public void setContentView(View view) { mWindow.setContentView(view); }
+     public void setContentView(View view, ViewGroup.LayoutParams params) { mWindow.setContentView(view, params); }
 diff --git a/native/java/src/android/hardware/input/InputManager.java b/native/java/src/android/hardware/input/InputManager.java
 new file mode 100644
 index 0000000..b920731
@@ -324,6 +2040,24 @@ index 5f3f1f7..4bdcc06 100644
 +    public static boolean isExternalStorageManager() { return true; }
 +    public static boolean isExternalStorageManager(File path) { return true; }
  }
+diff --git a/native/java/src/android/preference/PreferenceManager.java b/native/java/src/android/preference/PreferenceManager.java
+new file mode 100644
+index 0000000..49d0b45
+--- /dev/null
++++ b/native/java/src/android/preference/PreferenceManager.java
+@@ -0,0 +1,12 @@
++package android.preference;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++public class PreferenceManager {
++    public static SharedPreferences getDefaultSharedPreferences(Context context) {
++        return context.getSharedPreferences(getDefaultSharedPreferencesName(context), Context.MODE_PRIVATE);
++    }
++    public static String getDefaultSharedPreferencesName(Context context) { return context.getPackageName() + "_preferences"; }
++    public static void setDefaultValues(Context context, int resId, boolean readAgain) {}
++}
 diff --git a/native/java/src/android/view/InputDevice.java b/native/java/src/android/view/InputDevice.java
 index 465bd68..ffbf3a2 100644
 --- a/native/java/src/android/view/InputDevice.java
@@ -361,6 +2095,80 @@ index 465bd68..ffbf3a2 100644
 +    public boolean[] hasKeys(int... keys) { return new boolean[keys.length]; }
 +    public android.os.Vibrator getVibrator() { return vibrator; }
  }
+diff --git a/native/java/src/android/view/LayoutInflater.java b/native/java/src/android/view/LayoutInflater.java
+index 2e50739..31bdf53 100644
+--- a/native/java/src/android/view/LayoutInflater.java
++++ b/native/java/src/android/view/LayoutInflater.java
+@@ -91,7 +91,7 @@ public abstract class LayoutInflater {
+             View temp = createViewFromTag(root, name, mContext, attrs);
+             ViewGroup.LayoutParams params = null;
+             if (root != null) {
+-                params = root.generateLayoutParams(attrs);
++                params = paramsOf(root, attrs);
+                 if (!attachToRoot) temp.setLayoutParams(params);
+             }
+             rInflate(parser, temp, temp.getContext(), attrs, true);
+@@ -123,7 +123,7 @@ public abstract class LayoutInflater {
+             } else {
+                 View view = createViewFromTag(parent, name, context, attrs);
+                 ViewGroup group = (ViewGroup) parent;
+-                ViewGroup.LayoutParams params = group.generateLayoutParams(attrs);
++                ViewGroup.LayoutParams params = paramsOf(group, attrs);
+                 rInflate(parser, view, view.getContext(), attrs, true);
+                 group.addView(view, params);
+             }
+@@ -160,7 +160,7 @@ public abstract class LayoutInflater {
+             } else {
+                 View view = createViewFromTag(parent, name, context, childAttrs);
+                 ViewGroup group = (ViewGroup) parent;
+-                ViewGroup.LayoutParams params = group.generateLayoutParams(childAttrs);
++                ViewGroup.LayoutParams params = paramsOf(group, childAttrs);
+                 rInflate(child, view, view.getContext(), childAttrs, true);
+                 if (id != View.NO_ID) view.setId(id);
+                 if (visibility >= 0) view.setVisibility(visibility);
+@@ -170,6 +170,21 @@ public abstract class LayoutInflater {
+         skip(parser);
+     }
+ 
++    private static ViewGroup.LayoutParams paramsOf(ViewGroup group, AttributeSet attrs) {
++        try {
++            return group.generateLayoutParams(attrs);
++        } catch (LinkageError e) {
++            ViewGroup.LayoutParams params = group.generateDefaultLayoutParams();
++            if (params == null) params = new ViewGroup.LayoutParams(-1, -1);
++            for (int i = 0; i < attrs.getAttributeCount(); ++i) {
++                int name = attrs.getAttributeNameResource(i), value = attrs.getAttributeIntValue(i, -1);
++                if (name == 0x010100f4) params.width = Math.max(-2, value);
++                if (name == 0x010100f5) params.height = Math.max(-2, value);
++            }
++            return params;
++        }
++    }
++
+     private static int visibilityOf(AttributeSet attrs) {
+         for (int i = 0; i < attrs.getAttributeCount(); ++i)
+             if (attrs.getAttributeNameResource(i) == ATTR_VISIBILITY)
+diff --git a/native/java/src/refract/Runtime.java b/native/java/src/refract/Runtime.java
+index f87db14..51cc778 100644
+--- a/native/java/src/refract/Runtime.java
++++ b/native/java/src/refract/Runtime.java
+@@ -30,6 +30,16 @@ public final class Runtime {
+     public static native String hostPath(String guestPath);
+     public static native String guestPath(String hostPath);
+ 
++    public static String hostFile(String guest) {
++        String host = hostPath(guest);
++        if (guest == null || !guest.startsWith("/") || !guest.equals(host)) return host;
++        for (int cut = guest.lastIndexOf('/'); cut > 0; cut = guest.lastIndexOf('/', cut - 1)) {
++            String parent = guest.substring(0, cut), mapped = hostPath(parent);
++            if (!parent.equals(mapped)) return mapped + guest.substring(cut).replace('/', java.io.File.separatorChar);
++        }
++        return host;
++    }
++
+     private static final Set<String> loaded = new HashSet<>();
+ 
+     public static void loadLibrary(String name) {
 diff --git a/native/java/src/refract/app/SystemServices.java b/native/java/src/refract/app/SystemServices.java
 index 9c92555..0ddec8b 100644
 --- a/native/java/src/refract/app/SystemServices.java
@@ -381,6 +2189,75 @@ index 9c92555..0ddec8b 100644
              default -> null;
          };
      }
+diff --git a/native/java/src/refract/view/WindowImpl.java b/native/java/src/refract/view/WindowImpl.java
+index a7d95ca..8fa586f 100644
+--- a/native/java/src/refract/view/WindowImpl.java
++++ b/native/java/src/refract/view/WindowImpl.java
+@@ -44,7 +44,12 @@ public class WindowImpl extends Window {
+     public View peekDecorView() { return decor; }
+     public void setContentView(View view) { setContentView(view, null); }
+     public void setContentView(int layoutResID) {
+-        refract.Runtime.log(5, "Window", "setContentView(layout 0x" + Integer.toHexString(layoutResID) + ") ignored");
++        try {
++            content.removeAllViews();
++            getLayoutInflater().inflate(layoutResID, content);
++        } catch (Throwable e) {
++            refract.Runtime.log(5, "Window", "setContentView(layout 0x" + Integer.toHexString(layoutResID) + ") ignored: " + e);
++        }
+     }
+     public void setContentView(View view, ViewGroup.LayoutParams params) {
+         content.removeAllViews();
+@@ -67,7 +72,14 @@ public class WindowImpl extends Window {
+         refract.Runtime.log(5, "Window", "takeSurface is not supported yet");
+     }
+     public void takeInputQueue(android.view.InputQueue.Callback cb) {}
+-    public android.view.WindowInsetsController getInsetsController() { return null; }
++    public android.view.WindowInsetsController getInsetsController() {
++        return (android.view.WindowInsetsController) java.lang.reflect.Proxy.newProxyInstance(WindowImpl.class.getClassLoader(),
++                new Class<?>[] {android.view.WindowInsetsController.class}, (proxy, method, args) -> {
++                    Class<?> type = method.getReturnType();
++                    if (method.getName().equals("equals")) return proxy == args[0];
++                    return type == int.class ? (Object) 0 : type == boolean.class ? (Object) false : type == String.class ? "insets" : null;
++                });
++    }
+     public void setDecorFitsSystemWindows(boolean fit) {}
+     public android.view.LayoutInflater getLayoutInflater() { return android.view.LayoutInflater.from(context); }
+     public View getCurrentFocus() { return decor; }
+diff --git a/native/java/tools/ShimBuilder.java b/native/java/tools/ShimBuilder.java
+index 8407799..5b51f2c 100644
+--- a/native/java/tools/ShimBuilder.java
++++ b/native/java/tools/ShimBuilder.java
+@@ -706,7 +706,7 @@ public class ShimBuilder {
+                         && ((owner.equals("java/nio/file/Paths") && name.equals("get"))
+                             || (owner.equals("java/nio/file/Path") && name.equals("of")))
+                         && desc.equals("(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;")) {
+-                    cob.swap().invokestatic(RUNTIME, "hostPath", S_TO_S).swap();
++                    cob.swap().invokestatic(RUNTIME, "hostFile", S_TO_S).swap();
+                     rewrites++;
+                 }
+                 if (ii.opcode() == Opcode.INVOKESPECIAL && name.equals("<init>")) {
+@@ -725,10 +725,10 @@ public class ShimBuilder {
+                         default -> { }
+                     }
+                     if (top) {
+-                        cob.invokestatic(RUNTIME, "hostPath", S_TO_S);
++                        cob.invokestatic(RUNTIME, "hostFile", S_TO_S);
+                         rewrites++;
+                     } else if (second) {
+-                        cob.swap().invokestatic(RUNTIME, "hostPath", S_TO_S).swap();
++                        cob.swap().invokestatic(RUNTIME, "hostFile", S_TO_S).swap();
+                         rewrites++;
+                     }
+                 }
+@@ -771,7 +771,7 @@ public class ShimBuilder {
+                 return new org.objectweb.asm.MethodVisitor(ASM9, super.visitMethod(acc, n, d, sig, ex)) {
+                     void hostPath(boolean second) {
+                         if (second) super.visitInsn(org.objectweb.asm.Opcodes.SWAP);
+-                        super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, rt, "hostPath", s2s, false);
++                        super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, rt, "hostFile", s2s, false);
+                         if (second) super.visitInsn(org.objectweb.asm.Opcodes.SWAP);
+                         rewrites++;
+                     }
 diff --git a/native/src/host_runtime.cpp b/native/src/host_runtime.cpp
 index 4a8bde1..55d5c1f 100644
 --- a/native/src/host_runtime.cpp
@@ -394,3 +2271,84 @@ index 4a8bde1..55d5c1f 100644
      }
      const AppConfig& app = App();
      std::wstring jdk = FindJdk();
+diff --git a/platform-sdk/apk/src/com/oculus/platform/loader/EntryPoint.java b/platform-sdk/apk/src/com/oculus/platform/loader/EntryPoint.java
+index 08091c2..4a07da0 100644
+--- a/platform-sdk/apk/src/com/oculus/platform/loader/EntryPoint.java
++++ b/platform-sdk/apk/src/com/oculus/platform/loader/EntryPoint.java
+@@ -28,6 +28,10 @@ public final class EntryPoint {
+         return nativeLoad(pkg, versionCode, versionName, deviceId, major, minor, patch);
+     }
+ 
++    public static long load32(Context app, Context platform, int major, int minor, int patch, int unused1, int unused2) {
++        return load64(app, platform, major, minor, patch, unused1, unused2);
++    }
++
+     private static native long nativeLoad(String pkg, long versionCode, String versionName, String deviceId,
+                                           int major, int minor, int patch);
+ }
+diff --git a/platform-sdk/native/CMakeLists.txt b/platform-sdk/native/CMakeLists.txt
+index c8e2628..54ac67c 100644
+--- a/platform-sdk/native/CMakeLists.txt
++++ b/platform-sdk/native/CMakeLists.txt
+@@ -6,11 +6,11 @@ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ set(CMAKE_CXX_EXTENSIONS OFF)
+ 
+-if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
+-  message(FATAL_ERROR "The Platform SDK stand-in is loaded into arm64 games; build it with -DANDROID_ABI=arm64-v8a")
+-endif()
+-
+ add_library(refract_ovrplatform SHARED ovr_platform.cpp stub_pool.S)
+ target_compile_options(refract_ovrplatform PRIVATE -Wall -Wextra -fvisibility=hidden)
+ target_link_libraries(refract_ovrplatform PRIVATE log aaudio)
+ target_link_options(refract_ovrplatform PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL -static-libstdc++)
++if(ANDROID_ABI STREQUAL "armeabi-v7a")
++  target_sources(refract_ovrplatform PRIVATE ../../android-runtime/properties32.cpp)
++  target_link_options(refract_ovrplatform PRIVATE -Wl,--wrap=__system_property_get)
++endif()
+diff --git a/platform-sdk/native/stub_pool.S b/platform-sdk/native/stub_pool.S
+index a34c5ed..cb4bdcb 100644
+--- a/platform-sdk/native/stub_pool.S
++++ b/platform-sdk/native/stub_pool.S
+@@ -2,12 +2,30 @@
+ // Stub i loads its index and calls refract_ovr_stub_dispatch(i), which logs the name on the
+ // first call and returns a harmless value for that function's kind (0, "", an empty array
+ // or a request id). d0 is cleared too, so float/double getters read 0.
+-#if !defined(__aarch64__)
+-#error "The Platform SDK stand-in is loaded into arm64 games only"
+-#endif
+-
+ #define REFRACT_OVR_STUB_COUNT 4096
+ 
++#if defined(__arm__)
++    .syntax unified
++    .text
++    .arm
++    .p2align 3
++    .globl refract_ovr_stub_pool
++    .hidden refract_ovr_stub_pool
++    .type refract_ovr_stub_pool, %function
++refract_ovr_stub_pool:
++    .set stub_index, 0
++    .rept REFRACT_OVR_STUB_COUNT
++    movw r12, #stub_index
++    b refract_ovr_stub_common
++    .set stub_index, stub_index + 1
++    .endr
++    .type refract_ovr_stub_common, %function
++refract_ovr_stub_common:
++    push {r4, lr}
++    mov r0, r12
++    bl refract_ovr_stub_dispatch
++    pop {r4, pc}
++#else
+     .text
+     .p2align 3
+     .globl refract_ovr_stub_pool
+@@ -34,4 +52,6 @@ refract_ovr_stub_common:
+     ret
+     .size refract_ovr_stub_common, . - refract_ovr_stub_common
+ 
++#endif
++
+     .section .note.GNU-stack, "", %progbits

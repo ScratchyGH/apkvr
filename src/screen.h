@@ -15,7 +15,7 @@ uint32_t magic;
 uint16_t version,type;
 uint32_t size,width,height,layers,format,pixel,part;
 uint32_t pad;
-uint64_t sequence,time,payload;
+uint64_t frameNumber,time,frameBytes;
 };
 struct FrameView{
 uint32_t count,flags;
@@ -35,7 +35,7 @@ struct Icon;
 Icon screenArt();
 extern int waitForScreen;
 void drawScreen(const std::function<void(float,float)>& hud);
-bool acceptFrame(const FrameHeader& h,const FrameView& view,const std::vector<uint8_t>& payload);
+bool acceptFrame(const FrameHeader& h,const FrameView& view,const std::vector<uint8_t>& frameBytes);
 extern HANDLE frameReady;
 extern std::atomic<int> shownFrames;
 extern std::atomic<bool> pictureBroken,sharing;

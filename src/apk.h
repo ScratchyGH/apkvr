@@ -30,5 +30,7 @@ std::map<std::string,std::string> properties;
 std::string utf8(const fs::path& p);
 fs::path path8(const std::string& s);
 ApkInfo readApk(const fs::path& file);
+struct ApkHead{std::string package,split;};
+ApkHead readHead(const fs::path& file);
 struct Verdict{Move move;std::string reason;bool sure;};
 Verdict classify(const std::string& names);
