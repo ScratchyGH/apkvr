@@ -36,13 +36,24 @@ if(p==std::string::npos)return "";
 if(s[p]=='"'){size_t e=s.find('"',p+1);return e==std::string::npos?"":s.substr(p+1,e-p-1);}
 return s.substr(p,s.find_first_of(",}",p)-p);
 }
-Price storePrice(const std::string& package,std::string& text){
+static std::string plain(const std::string& s){
+std::string r;
+for(size_t i=0;i<s.size();i++){
+if(s[i]!='\\'||i+1>=s.size()){r+=s[i];continue;}
+if(s[++i]!='u'||i+4>=s.size()){r+=s[i];continue;}
+r+=narrow(std::wstring(1,(wchar_t)strtol(s.substr(i+1,4).c_str(),nullptr,16)));
+i+=4;
+}
+return r;
+}
+Price storePrice(const std::string& package,std::string& text,std::string* name){
 if(package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")!=std::string::npos)return Price::absent;
 std::string s;
 DWORD answer=0;
 if(!read(github,L"/threethan/MetaMetadata/main/data/oculus_public/"+wide(package)+L".json",s,answer))return Price::unknown;
 if(answer==404)return Price::absent;
 if(answer!=200)return Price::unknown;
+if(name)*name=plain(field(s,0,s.size(),"display_name"));
 size_t a=s.find("\"current_offer\"");
 if(a==std::string::npos)return Price::absent;
 size_t b=s.find("\"price\"",a),e=b==std::string::npos?b:s.find('}',b);

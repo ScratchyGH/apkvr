@@ -6,7 +6,7 @@ CXX="x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -static -s -ffile-prefix-map=$I
 mkdir -p build
 x86_64-w64-mingw32-windres -I src src/apkvr.rc build/apkvr.o
 $CXX -DD3DCompile=readyShader -I"$IMGUI" -I"$IMGUI/backends" -c "$IMGUI"/backends/imgui_impl_dx11.cpp -o build/dx11.o
-$CXX -municode -mwindows -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -I"$IMGUI" -I"$IMGUI/backends" -I"$VULKAN/include" src/main.cpp src/play.cpp src/screen.cpp src/input.cpp src/hardware.cpp src/glass.cpp src/ready.cpp src/engine.cpp src/store.cpp src/android.cpp src/apk.cpp "$IMGUI"/imgui.cpp "$IMGUI"/imgui_draw.cpp "$IMGUI"/imgui_tables.cpp "$IMGUI"/imgui_widgets.cpp build/dx11.o "$IMGUI"/backends/imgui_impl_win32.cpp build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz
+$CXX -municode -mwindows -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -I"$IMGUI" -I"$IMGUI/backends" -I"$VULKAN/include" src/main.cpp src/play.cpp src/screen.cpp src/input.cpp src/hardware.cpp src/glass.cpp src/ready.cpp src/engine.cpp src/store.cpp src/headset.cpp src/android.cpp src/apk.cpp "$IMGUI"/imgui.cpp "$IMGUI"/imgui_draw.cpp "$IMGUI"/imgui_tables.cpp "$IMGUI"/imgui_widgets.cpp build/dx11.o "$IMGUI"/backends/imgui_impl_win32.cpp build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz -lcfgmgr32
 : "${REFRACT:?path to an unpacked Refract 1.0.2 win64 release}" "${PARTS:?folder with refract-android.jar, prepare.jar, driver.jar, libopenxr_runtime.so, libvrapiimpl.so, libvulkan.so, gl and samples}"
 rm -rf build/pack
 P=build/pack/core
@@ -29,7 +29,8 @@ cp licences/* $P/licences/
 cp "$REFRACT/tools/dex2jar/lib/open-source-license.txt" $P/licences/dex2jar.txt
 cp "$REFRACT/prebuilts/digitalis/NOTICE" $P/licences/digitalis.txt
 mkdir -p build/pack/samples
-cp "$PARTS"/samples/* build/pack/samples/
+rm -f build/pack/samples/*.apk
+cp "$PARTS"/samples/*.png build/pack/samples/
 rm -f build/core.zip
 (cd build/pack && zip -qr9 ../core.zip samples core)
 cat build/app.exe build/core.zip > apkvr.exe

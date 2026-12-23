@@ -1,0 +1,382 @@
+#include "headset.h"
+#include "engine.h"
+#include "store.h"
+#include <ws2tcpip.h>
+#include <cfgmgr32.h>
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+static std::mutex door;
+static Headset seen;
+static std::set<std::string> asked;
+static HANDLE bell;
+static std::atomic<bool> tabOpen;
+static std::function<void()> changed;
+static std::function<void(const std::string&)> added;
+static Child server;
+template<class F>static void change(F f){
+{
+std::lock_guard<std::mutex> g(door);
+f(seen);
+}
+changed();
+}
+Headset headset(){
+std::lock_guard<std::mutex> g(door);
+return seen;
+}
+void headsetEvent(){if(bell)SetEvent(bell);}
+void headsetOpen(bool open){if(tabOpen.exchange(open)!=open&&open)headsetEvent();}
+void askGrab(const std::string& package){
+{
+std::lock_guard<std::mutex> g(door);
+asked.insert(package);
+}
+headsetEvent();
+}
+struct Wire{
+SOCKET s=INVALID_SOCKET;
+~Wire(){if(s!=INVALID_SOCKET)closesocket(s);}
+bool open(){
+s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+sockaddr_in a{};
+a.sin_family=AF_INET;
+a.sin_port=htons(5037);
+a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+DWORD wait=30000;
+int room=1<<20;
+setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&wait,sizeof(wait));
+setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&wait,sizeof(wait));
+setsockopt(s,SOL_SOCKET,SO_RCVBUF,(char*)&room,sizeof(room));
+return !connect(s,(sockaddr*)&a,sizeof(a));
+}
+bool put(const void* p,size_t n){
+for(auto* c=(const char*)p;n;){int k=send(s,c,(int)n,0);if(k<=0)return false;c+=k;n-=k;}
+return true;
+}
+bool take(void* p,size_t n){
+for(auto* c=(char*)p;n;){int k=recv(s,c,(int)std::min<size_t>(n,1<<20),0);if(k<=0)return false;c+=k;n-=k;}
+return true;
+}
+bool ask(const std::string& what){
+char head[5];
+snprintf(head,5,"%04x",(unsigned)what.size());
+char answer[4];
+return put(head,4)&&put(what.data(),what.size())&&take(answer,4)&&!memcmp(answer,"OKAY",4);
+}
+std::string block(){
+char head[5]{};
+if(!take(head,4))return "";
+std::string s(strtoul(head,nullptr,16),0);
+return take(s.data(),s.size())?s:"";
+}
+};
+static bool serving(){
+Wire w;
+return w.open()&&w.ask("host:version")&&!w.block().empty();
+}
+static bool serve(){
+if(serving())return true;
+if(!usbToolReady())return false;
+if(server.running)finish(server);
+server=start(L"\""+usbTool().wstring()+L"\" nodaemon server",home(),home()/L"logs"/L"usb.txt");
+for(int i=0;i<50&&server.running;i++){
+Sleep(100);
+if(serving())return true;
+if(WaitForSingleObject(server.running,0)==WAIT_OBJECT_0)break;
+}
+return false;
+}
+static bool run(const std::string& serial,const std::string& command,std::string& out){
+Wire w;
+out.clear();
+if(!w.open()||!w.ask("host:transport:"+serial)||!w.ask("exec:"+command))return false;
+char b[16384];
+int n;
+while((n=recv(w.s,b,sizeof(b),0))>0)out.append(b,n);
+return n==0;
+}
+static std::string pull(const std::string& serial,const std::string& from,const fs::path& to,long long size,const std::function<bool(long long)>& moved){
+static const char* lost="The headset was unplugged.";
+Wire w;
+if(!w.open()||!w.ask("host:transport:"+serial)||!w.ask("sync:"))return lost;
+uint32_t n=(uint32_t)from.size();
+if(!w.put("RECV",4)||!w.put(&n,4)||!w.put(from.data(),n))return lost;
+HANDLE f=CreateFileW(to.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+if(f==INVALID_HANDLE_VALUE)return "The games folder is not writable.";
+std::vector<char> b(1<<16);
+std::string trouble;
+long long have=0;
+for(;;){
+struct{char id[4];uint32_t size;}head;
+if(!w.take(&head,8)){trouble=lost;break;}
+if(!memcmp(head.id,"DONE",4))break;
+if(head.size>b.size()){trouble=lost;break;}
+if(!w.take(b.data(),head.size)){trouble=lost;break;}
+if(memcmp(head.id,"DATA",4)){trouble="The headset would not hand it over: "+std::string(b.data(),head.size);break;}
+DWORD put=0;
+if(!WriteFile(f,b.data(),head.size,&put,nullptr)||put!=head.size){trouble="The disk is full.";break;}
+have+=head.size;
+if(!moved(head.size)){trouble="Stopped.";break;}
+}
+CloseHandle(f);
+if(trouble.empty()&&have!=size)trouble="A file arrived incomplete.";
+return trouble;
+}
+struct Plug{bool there=false,door=false,broken=false;};
+static Plug plugged(){
+Plug p;
+ULONG n=0,flags=CM_GETIDLIST_FILTER_ENUMERATOR|CM_GETIDLIST_FILTER_PRESENT;
+if(CM_Get_Device_ID_List_SizeW(&n,L"USB",flags)||!n)return p;
+std::wstring all(n,0);
+if(CM_Get_Device_ID_ListW(L"USB",all.data(),n,flags))return p;
+for(const wchar_t* id=all.c_str();*id;id+=wcslen(id)+1){
+std::wstring s=id;
+if(s.find(L"VID_2833")==std::wstring::npos&&s.find(L"VID_2D40")==std::wstring::npos)continue;
+p.there=true;
+DEVINST d;
+wchar_t kinds[1024]{};
+ULONG size=sizeof(kinds)-4,state=0,problem=0;
+if(CM_Locate_DevNodeW(&d,(wchar_t*)id,CM_LOCATE_DEVNODE_NORMAL)||CM_Get_DevNode_Registry_PropertyW(d,CM_DRP_COMPATIBLEIDS,nullptr,kinds,&size,0))continue;
+for(const wchar_t* k=kinds;*k;k+=wcslen(k)+1)if(wcsstr(k,L"Class_FF&SubClass_42&Prot_01")||wcsstr(k,L"Class_ff&SubClass_42&Prot_01")){
+p.door=true;
+if(!CM_Get_DevNode_Status(&state,&problem,d,0)&&(state&DN_HAS_PROBLEM))p.broken=true;
+}
+}
+return p;
+}
+static std::vector<std::string> lines(const std::string& s){
+std::vector<std::string> r;
+for(size_t p=0;p<s.size();){
+size_t e=s.find('\n',p);
+if(e==std::string::npos)e=s.size();
+std::string t=s.substr(p,e-p);
+while(!t.empty()&&(t.back()=='\r'||t.back()==' '))t.pop_back();
+if(!t.empty())r.push_back(t);
+p=e+1;
+}
+return r;
+}
+static bool clean(const std::string& package){return !package.empty()&&package.size()<200&&package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")==std::string::npos&&package.find('.')!=std::string::npos&&package[0]!='.';}
+static std::string guess(const std::string& package){
+std::string s=package.substr(package.rfind('.')+1);
+if(!s.empty())s[0]=(char)toupper((unsigned char)s[0]);
+return s;
+}
+static fs::path grabbedFile(){return home()/L"direct-grabbed.txt";}
+static std::map<std::string,long long> grabbed(){
+std::map<std::string,long long> r;
+std::ifstream in(grabbedFile(),std::ios::binary);
+std::string p;
+for(long long c;in>>p>>c;)r[p]=c;
+return r;
+}
+static void remember(const std::string& package,long long code){
+auto all=grabbed();
+all[package]=code;
+std::ofstream f(grabbedFile(),std::ios::binary|std::ios::trunc);
+for(auto& [p,c]:all)f<<p<<" "<<c<<"\n";
+}
+static void sort(HeadsetGame& g,const std::map<std::string,long long>& before){
+long long have=libraryCode(g.package);
+auto i=before.find(g.package);
+if(have>=0&&i!=before.end())have=std::max(have,i->second);
+g.update=have>=0&&have<g.code;
+if(std::string n=have>=0?loadGame(g.package,L"name"):"";!n.empty())g.name=n;
+if(have>=g.code&&have>=0)g.state=Grab::added;
+else if(g.state==Grab::paid||g.state==Grab::failed||g.state==Grab::full)return;
+else if(!g.vr)g.state=Grab::flat;
+else if(!g.update&&i!=before.end()&&i->second>=g.code)g.state=Grab::removed;
+else g.state=Grab::waiting;
+}
+static bool list(const std::string& serial,std::vector<HeadsetGame>& out){
+std::string s,command,vr;
+if(!run(serial,"pm list packages -3 --show-versioncode",s))return false;
+std::map<std::string,HeadsetGame> all;
+for(auto& l:lines(s)){
+if(!l.starts_with("package:"))continue;
+size_t e=l.find(' ');
+HeadsetGame g;
+g.package=l.substr(8,e==std::string::npos?e:e-8);
+if(size_t v=l.find("versionCode:");v!=std::string::npos)g.code=strtoll(l.c_str()+v+12,nullptr,10);
+g.name=guess(g.package);
+g.vr=false;
+if(clean(g.package))all[g.package]=g;
+}
+run(serial,"for c in com.oculus.intent.category.VR org.khronos.openxr.intent.category.IMMERSIVE_HMD; do cmd package query-activities --brief -a android.intent.action.MAIN -c $c; done",vr);
+for(auto& l:lines(vr)){
+size_t a=l.find_first_not_of(' '),e=l.find('/');
+if(a==std::string::npos||e==std::string::npos)continue;
+if(auto i=all.find(l.substr(a,e-a));i!=all.end())i->second.vr=true;
+}
+for(auto& [p,g]:all)command+=" "+p;
+if(!command.empty()&&!run(serial,"for p in"+command+"; do echo \"=$p\"; pm path $p | sed 's/^package://' | while read -r f; do stat -c '%s %n' \"$f\"; done; find /sdcard/Android/obb/$p -type f -exec stat -c '%s %n' {} + 2>/dev/null; done",s))return false;
+HeadsetGame* g=nullptr;
+for(auto& l:lines(s)){
+if(l[0]=='='){auto i=all.find(l.substr(1));g=i==all.end()?nullptr:&i->second;continue;}
+size_t e=l.find(' ');
+if(!g||e==std::string::npos||l.find_first_not_of("0123456789")!=e)continue;
+g->files.push_back({l.substr(e+1),strtoll(l.c_str(),nullptr,10)});
+g->bytes+=g->files.back().second;
+}
+for(auto& [p,x]:all)if(!x.files.empty())out.push_back(std::move(x));
+return true;
+}
+static void price(HeadsetGame& g){
+std::string cost,name;
+bool known;
+bool paid=gamePaid(g.package,cost,name,known);
+if(!name.empty())g.name=name;
+if(paid){g.state=Grab::paid;g.note=cost;}
+else if(!known&&g.state==Grab::waiting)g.state=Grab::unpriced;
+else if(known&&g.state==Grab::unpriced)g.state=Grab::waiting;
+}
+static std::string leaf(const std::string& path){
+std::string s=path.substr(path.rfind('/')+1);
+for(auto& c:s)if((unsigned char)c<32||strchr("<>:\"\\|?*",c))c='_';
+return s==".."||s=="."?"_":s;
+}
+static void fetchGame(const std::string& serial,HeadsetGame g){
+auto set=[&](auto f){change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package)f(x);});};
+auto end=[&](Grab state,const std::string& note){set([&](HeadsetGame& x){x.state=state;x.note=note;x.done=0;x.asked=false;});};
+fs::path folder=home()/L"headset"/wide(g.package);
+std::error_code ec;
+fs::remove_all(home()/L"headset",ec);
+auto space=fs::space(home(),ec);
+if(!ec&&space.available<(uint64_t)g.bytes*3/2+(2ull<<30)){end(Grab::full,"");return;}
+fs::create_directories(folder/wide(g.package),ec);
+set([](HeadsetGame& x){x.state=Grab::busy;x.done=0;x.note="Copying from the headset";});
+std::vector<fs::path> splits;
+std::string trouble;
+ULONGLONG told=0;
+long long done=0;
+for(auto& [from,size]:g.files){
+bool apk=from.ends_with(".apk");
+fs::path to=(apk?folder:folder/wide(g.package))/wide(leaf(from));
+if(apk&&to.filename()!=L"base.apk")splits.push_back(to);
+trouble=pull(serial,from,to,size,[&](long long n){
+done+=n;
+if(GetTickCount64()-told>60){told=GetTickCount64();set([&](HeadsetGame& x){x.done=done;});}
+return !banned()||done%(64<<20);
+});
+if(!trouble.empty())break;
+}
+if(trouble.empty()){
+set([&](HeadsetGame& x){x.done=x.bytes;x.note="Adding it to the library";});
+bool fresh=libraryCode(g.package)<0;
+std::vector<std::string> gripes;
+auto names=addGames({folder},[](const std::string&,float){},gripes);
+if(names.empty())trouble=gripes.empty()?"It could not be added.":gripes[0];
+else{
+keepSplits(g.package,splits);
+if(fresh)putInFolder(g.package,directFolder());
+remember(g.package,g.code);
+}
+}
+fs::remove_all(home()/L"headset",ec);
+if(!trouble.empty()){end(Grab::failed,trouble);return;}
+set([&](HeadsetGame& x){x.name=loadGame(g.package,L"name");});
+end(Grab::added,"");
+added(g.package);
+}
+static void link(Link l,const std::string& name="",const std::string& trouble=""){
+bool same;
+{
+std::lock_guard<std::mutex> g(door);
+same=seen.link==l&&seen.name==name&&seen.trouble==trouble;
+}
+if(!same)change([&](Headset& h){
+h.link=l;
+h.name=name;
+h.trouble=trouble;
+if(l!=Link::ready&&l!=Link::reading){h.games.clear();h.serial.clear();}
+});
+}
+static bool look(){
+Plug plug=plugged();
+if(!plug.there&&!tabOpen){link(Link::none);return false;}
+if(!serve()){link(usbToolReady()?plug.there?Link::joining:Link::none:Link::tool,"",plug.there?"plugged":"");return plug.there;}
+std::string devices,serial,out;
+bool locked=false,joining=false;
+{
+Wire w;
+if(w.open()&&w.ask("host:devices"))devices=w.block();
+}
+for(auto& l:lines(devices)){
+size_t t=l.find('\t');
+if(t==std::string::npos)continue;
+std::string id=l.substr(0,t),state=l.substr(t+1);
+if(state=="unauthorized")locked=true;
+else if(state!="device")joining=true;
+else if(serial.empty()){
+if(id==headset().serial){serial=id;continue;}
+if(run(id,"getprop ro.product.manufacturer; getprop ro.product.model; pm has-feature android.hardware.vr.headtracking && echo headset",out)){
+auto l=lines(out);
+if(l.size()<2)continue;
+bool vr=l.size()>2;
+for(auto n:{"Oculus","Meta","Pico"})vr|=!lstrcmpiA(l[0].c_str(),n);
+if(!vr)continue;
+serial=id;
+change([&](Headset& h){h.serial=id;h.name=l[1];h.trouble.clear();h.games.clear();h.link=Link::reading;});
+}
+}
+}
+if(serial.empty()){
+link(locked?Link::locked:joining||(plug.door&&!plug.broken)?Link::joining:plug.door?Link::driver:plug.there?Link::off:Link::none);
+return plug.there||locked||joining;
+}
+static std::string listed;
+static ULONGLONG when;
+Headset now=headset();
+if(now.link==Link::reading||listed!=serial||GetTickCount64()-when>20000){
+std::vector<HeadsetGame> fresh;
+if(!list(serial,fresh)){link(Link::joining);return true;}
+auto before=grabbed();
+for(auto& g:fresh){
+for(auto& old:now.games)if(old.package==g.package&&old.code==g.code){g.name=old.name;g.note=old.note;g.state=old.state;}
+sort(g,before);
+}
+std::sort(fresh.begin(),fresh.end(),[](auto& a,auto& b){return a.vr!=b.vr?a.vr:a.bytes<b.bytes;});
+listed=serial;
+when=GetTickCount64();
+change([&](Headset& h){h.games=fresh;h.link=Link::ready;});
+for(auto& g:fresh)if(g.state==Grab::waiting||g.state==Grab::unpriced||g.state==Grab::removed||g.state==Grab::flat){
+if(!now.games.empty()&&g.state!=Grab::unpriced&&std::any_of(now.games.begin(),now.games.end(),[&](auto& o){return o.package==g.package;}))continue;
+price(g);
+change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package){x.name=g.name;x.note=g.note;x.state=g.state;}});
+}
+}
+bool itself=setting(L"direct",1);
+HeadsetGame next;
+{
+std::lock_guard<std::mutex> g(door);
+for(auto& x:seen.games)if(asked.count(x.package)&&x.state!=Grab::paid&&x.state!=Grab::added){next=x;break;}
+if(next.package.empty()&&itself)for(auto& x:seen.games)if(x.state==Grab::waiting){next=x;break;}
+asked.erase(next.package);
+}
+if(next.package.empty())return true;
+if(next.state!=Grab::waiting){
+price(next);
+if(next.state==Grab::paid||next.state==Grab::unpriced){change([&](Headset& h){for(auto& x:h.games)if(x.package==next.package){x.state=next.state;x.note=next.note;}});return true;}
+}
+fetchGame(serial,next);
+headsetEvent();
+return true;
+}
+void watchHeadset(std::function<void()> onChange,std::function<void(const std::string&)> onAdded){
+changed=std::move(onChange);
+added=std::move(onAdded);
+bell=CreateEventW(nullptr,FALSE,TRUE,nullptr);
+std::thread([]{
+WSADATA w;
+WSAStartup(MAKEWORD(2,2),&w);
+bool busy=true;
+for(;;){
+WaitForSingleObject(bell,busy||tabOpen?2000:INFINITE);
+if(banned()){link(Link::none);busy=false;continue;}
+try{busy=look();}catch(const std::exception&){busy=true;}
+}
+}).detach();
+}

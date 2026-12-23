@@ -12,11 +12,32 @@ Based on Refract: https://github.com/MIXIDtheSilly/Refract
 2. Drop an `.apk` on it, with its `.obb` files if it has any. Folders, `.zip`, `.xapk`, `.apks` and `.apkm` files work too.
 3. Press **Play**, and the mouse goes to the game. `Esc` frees it, a click takes it back. The keys are on the Controls page.
 
+## DirectLoad
+
+Plug a Quest or Pico into the PC with a USB cable and its games land in your library, in the folder **Directly Loaded Games**.
+
+1. Turn on developer mode for the headset in the Meta Horizon app.
+2. Open the **DirectLoad** tab and press **Download** once. It fetches Google's USB tool (adb, 8 MB) from Google.
+3. Plug the headset in, put it on and choose **Always allow from this computer**.
+
+After that apkvr copies new games and updates by itself whenever the headset is plugged in. The switch on the page turns that off. If Windows has no driver for the headset, the page says so and links to Meta's.
+
+**Save APK** writes a game back out as an unchanged `.apk`. A game with several files is saved as a folder with its `.apk` files and its `.obb` data.
+
+Games that cost money on the Meta store are not copied. They stay on the headset and give no strike. Nothing on the headset is changed.
+
 ## Folders
 
 **New folder** makes one. Drag a game onto a folder to move it, drag one game onto another to make a folder of both, and drag it onto the back arrow to take it out. The **Folder** button on a game does the same.
 
-**Test Apks** is there from the start with three entries. Arm Test is built in. [QuakeQuest](https://github.com/DrBeef/QuakeQuest) (GPL-2.0) is Quake's free first episode in VR; it downloads from its own GitHub release, 11 MB, and runs as a 32-bit game. Open Brush is a free painting app (Apache-2.0) that downloads from its own GitHub release, 294 MB.
+**Test Apks** is there from the start with four entries. None of them is installed or built in: each one downloads from GitHub when you press **Download**.
+
+| Test app | Size | From |
+| --- | --- | --- |
+| Arm Test | 1 MB | This repository, `apps` |
+| Arm Test 32, a 32-bit game | 1 MB | This repository, `apps` |
+| [QuakeQuest](https://github.com/DrBeef/QuakeQuest) (GPL-2.0), Quake's free first episode in VR, a 32-bit game | 11 MB | Its own release |
+| Open Brush (Apache-2.0), a free painting app | 294 MB | Its own release |
 
 ## Movement
 
@@ -117,7 +138,7 @@ Needs mingw-w64 with zlib, a JDK 27, the NDK and:
 
 The build changes one constant in the packed `refract_native.exe`: a 5 second start-up wait becomes 100 ms. `patches/refract.patch` has the same change in source form.
 
-`src/shaders.h` is generated from `shaders/` by `shaders/compile.cpp`, a Windows program that needs `d3dcompiler_47.dll`. `parts/samples/ArmTest.apk` is Khronos's hello_xr with `patches/armtest.patch`.
+`src/shaders.h` is generated from `shaders/` by `shaders/compile.cpp`, a Windows program that needs `d3dcompiler_47.dll`. `apps/ArmTest.apk` and `apps/ArmTest32.apk` are Khronos's hello_xr with `patches/armtest.patch`.
 
 `tests/motion.cpp` runs the movement against a Gorilla-style physics model, `tests/apk.cpp` checks detection, `tests/tune.cpp` simulates the automatic graphics.
 

@@ -245,11 +245,12 @@ std::ofstream(android()/L"ready")<<imageHash;
 fs::remove(image,ec);
 fs::remove(zip,ec);
 }
-struct Sample{const char *package,*name,*version,*engine,*move,*reason;long long size;const wchar_t* link;const char *hash,*note;int room;bool old;};
+struct Sample{const char *package,*name,*version,*engine,*move,*reason;long long size;const wchar_t *host,*link;const char *hash,*note;int room;bool old;};
 static const Sample samples[]{
-{"com.Icosa.OpenBrush","Open Brush","2.32.56","Unity","sticks","moveSpeed",308957292,L"/icosa-foundation/open-brush/releases/download/2.32.56/OpenBrush_Quest_2.32.56.apk","0acc94032449e42a088a56222b2c36fbed0e33d2b878fdcb7fd2ed2987b846a6","From the Open Brush project on GitHub. A free painting app, good for checking the picture and the controls.",1200,false},
-{"com.drbeef.quakequest","QuakeQuest","1.4.1","","sticks","",11445639,L"/DrBeef/QuakeQuest/releases/download/v1.4.1/quakequest-1.4.1.apk","7dd912f1b5b37b30cc831379355c2858b6c16b3dc7f41d70d146c0b696269d70","From the QuakeQuest project on GitHub. Quake's free first episode in VR, running as a 32-bit game.",200,true},
-{"dev.deadbyte.armtest","Arm Test","1.0","","arms","",2352766,nullptr,"","Comes with ApkVR. A small floor to test arm movement on.",0,false}};
+{"com.Icosa.OpenBrush","Open Brush","2.32.56","Unity","sticks","moveSpeed",308957292,L"github.com",L"/icosa-foundation/open-brush/releases/download/2.32.56/OpenBrush_Quest_2.32.56.apk","0acc94032449e42a088a56222b2c36fbed0e33d2b878fdcb7fd2ed2987b846a6","From the Open Brush project on GitHub. A free painting app, good for checking the picture and the controls.",1200,false},
+{"com.drbeef.quakequest","QuakeQuest","1.4.1","","sticks","",11445639,L"github.com",L"/DrBeef/QuakeQuest/releases/download/v1.4.1/quakequest-1.4.1.apk","7dd912f1b5b37b30cc831379355c2858b6c16b3dc7f41d70d146c0b696269d70","From the QuakeQuest project on GitHub. Quake's free first episode in VR, running as a 32-bit game.",200,true},
+{"dev.deadbyte.armtest","Arm Test","1.0","","arms","",822368,L"raw.githubusercontent.com",L"/ScratchyGH/apkvr/main/apps/ArmTest.apk","9d9dac4b18a20e0fa50435c2bd7180f587029ac9fcf2b6d0eb59f73ed48555ba","From ApkVR's GitHub. A small floor to test arm movement on.",50,false},
+{"dev.deadbyte.armtest32","Arm Test 32","1.0","","arms","",717620,L"raw.githubusercontent.com",L"/ScratchyGH/apkvr/main/apps/ArmTest32.apk","361c5e294d65a5db42b57db107530033b938f4067921e3a6710db7c320b2158b","From ApkVR's GitHub. The same floor as a 32-bit game, to test the 32-bit engine.",50,true}};
 const char* sampleNote(const std::string& package){
 for(auto& s:samples)if(package==s.package)return s.note;
 return "";
@@ -297,11 +298,28 @@ list.push_back(name);
 writeFolders(list);
 return name;
 }
+static fs::path directFile(){return home()/L"direct.txt";}
+std::string directName(){
+std::ifstream in(directFile(),std::ios::binary);
+std::string s;
+std::getline(in,s);
+return s.empty()?"Directly Loaded Games":s;
+}
+std::string directFolder(){
+std::string name=directName();
+auto list=folders();
+if(std::find(list.begin(),list.end(),name)==list.end()){
+name=newFolder("Directly Loaded Games");
+std::ofstream(directFile(),std::ios::binary|std::ios::trunc)<<name;
+}
+return name;
+}
 std::string renameFolder(const std::string& from,const std::string& to){
 auto list=folders(),others=list;
 std::erase(others,from);
 std::string name=freeName(to,others);
 if(name==from)return from;
+if(from==directName())std::ofstream(directFile(),std::ios::binary|std::ios::trunc)<<name;
 for(auto& s:list)if(s==from)s=name;
 for(auto& g:library())if(g.group==from)putInFolder(g.package,name);
 writeFolders(list);
@@ -334,20 +352,11 @@ fs::create_directories(dir,ec);
 const Sample* pick=nullptr;
 for(auto& s:samples)if(package==s.package)pick=&s;
 if(!pick)throw std::runtime_error("Unknown test app.");
-if(pick->link){
 auto space=fs::space(home(),ec);
 if(!ec&&space.available<(uint64_t)pick->room<<20)throw std::runtime_error(std::string(pick->name)+" needs "+std::to_string(pick->room)+" MB of free space on this drive.");
-if(!fetchAll(L"github.com",pick->link,pick->size,pick->name,file,tell))throw std::runtime_error("The download stopped. Check your connection and try again. It continues where it left off.");
+if(!fetchAll(pick->host,pick->link,pick->size,pick->name,file,tell))throw std::runtime_error("The download stopped. Check your connection and try again. It continues where it left off.");
 tell("Checking the download",1);
 if(digest(file,L"SHA256",32)!=pick->hash){fs::remove(file,ec);throw std::runtime_error("The download was damaged. Try again.");}
-}else{
-Zip zip(self());
-const Entry* e=zip.find("samples/ArmTest.apk");
-if(!e)throw std::runtime_error("apkvr.exe is incomplete. Download it again.");
-Entry one=*e;
-one.name=utf8(file.filename());
-extract(zip,{&one},dir,0,"Adding Arm Test",tell);
-}
 std::vector<std::string> bad;
 auto done=addGames({file},tell,bad);
 fs::remove(file,ec);
@@ -623,6 +632,72 @@ if(p==Price::free)saveGame(package,L"store","free");
 if(p==Price::absent)saveGame(package,L"store","absent");
 return p!=Price::paid;
 }
+bool gamePaid(const std::string& package,std::string& price,std::string& name,bool& known){
+known=true;
+if(isSample(package)||!loadGame(package,L"store").empty())return false;
+Price p=storePrice(package,price,&name);
+known=p!=Price::unknown;
+return p==Price::paid;
+}
+fs::path usbTool(){return home()/L"adb"/L"adb.exe";}
+bool usbToolReady(){
+std::error_code ec;
+return fs::exists(home()/L"adb"/L"ready",ec);
+}
+void getUsbTool(const Tell& tell){
+if(usbToolReady())return;
+std::error_code ec;
+fs::path zip=home()/L"adb.zip",folder=home()/L"adb";
+if(!fetchAll(L"dl.google.com",L"/android/repository/platform-tools_r37.0.4-win.zip",8186951,"Google's USB tool",zip,tell))throw std::runtime_error("The download stopped. Check your connection and try again.");
+if(digest(zip,L"SHA256",32)!="03970b47fa3fa4115287c1ed1a47226bbee4d7af467abf42b31ddcdbac02722a"){fs::remove(zip,ec);throw std::runtime_error("The download was damaged. Try again.");}
+{
+Zip z(zip);
+std::vector<const Entry*> list;
+for(auto n:{"adb.exe","AdbWinApi.dll","AdbWinUsbApi.dll","NOTICE.txt"})if(auto* e=z.find(std::string("platform-tools/")+n))list.push_back(e);
+if(list.size()!=4)throw std::runtime_error("The download was damaged. Try again.");
+extract(z,list,folder,15,"Unpacking Google's USB tool",tell);
+}
+std::ofstream(folder/L"ready")<<"37.0.4";
+fs::remove(zip,ec);
+}
+long long libraryCode(const std::string& package){
+std::ifstream in(home()/L"apps"/path8(package)/L"app.properties",std::ios::binary);
+if(!in)return -1;
+for(std::string s;std::getline(in,s);)if(s.starts_with("versionCode="))return strtoll(s.c_str()+12,nullptr,10);
+return 0;
+}
+static std::vector<fs::path> filesIn(const fs::path& folder){
+std::vector<fs::path> out;
+std::error_code ec;
+for(auto& f:fs::directory_iterator(folder,ec))out.push_back(f.path());
+return out;
+}
+void keepSplits(const std::string& package,const std::vector<fs::path>& splits){
+fs::path to=home()/L"apps"/path8(package)/L"splits";
+std::error_code ec;
+fs::remove_all(to,ec);
+if(splits.empty())return;
+fs::create_directories(to,ec);
+for(auto& f:splits)fs::rename(f,to/f.filename(),ec);
+}
+bool severalFiles(const Game& g){return !filesIn(home()/L"obb"/path8(g.package)).empty()||!filesIn(g.folder/L"splits").empty();}
+void saveApk(const Game& g,const fs::path& target,const Tell& tell){
+auto splits=filesIn(g.folder/L"splits"),extras=filesIn(home()/L"obb"/path8(g.package));
+CopyState tally{&tell,"Saving "+g.name,0,0};
+for(auto& f:splits)tally.total+=fs::file_size(f);
+for(auto& f:extras)tally.total+=fs::file_size(f);
+tally.total+=fs::file_size(g.folder/L"base.apk");
+auto save=[&](const fs::path& from,const fs::path& to){
+if(!CopyFileExW(from.c_str(),to.c_str(),copied,&tally,nullptr,0))throw std::runtime_error(GetLastError()==ERROR_DISK_FULL?"The disk is full.":"Could not save "+utf8(to.filename())+" there.");
+tally.done+=fs::file_size(from);
+};
+if(splits.empty()&&extras.empty()){save(g.folder/L"base.apk",target);return;}
+fs::create_directories(target);
+save(g.folder/L"base.apk",target/(target.filename().wstring()+L".apk"));
+for(auto& f:splits)save(f,target/f.filename());
+if(!extras.empty())fs::create_directories(target/path8(g.package));
+for(auto& f:extras)save(f,target/path8(g.package)/f.filename());
+}
 std::string checkLibrary(){
 std::vector<std::string> paid;
 std::string games;
@@ -638,6 +713,8 @@ return warn(paid,games);
 }
 std::vector<std::string> addGames(const std::vector<fs::path>& picked,const Tell& tell,std::vector<std::string>& gripes){
 if(banned()){gripes.push_back(blocked);return {};}
+static std::mutex oneAtATime;
+std::lock_guard<std::mutex> alone(oneAtATime);
 unpackCore(tell);
 std::vector<fs::path> files,apks;
 std::vector<fs::path> unzipped;
