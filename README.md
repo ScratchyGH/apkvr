@@ -1,6 +1,6 @@
 # ApkVR
 
-Runs Quest VR games from their `.apk` on a Windows PC, on a normal monitor with mouse and keyboard. No headset, no Android emulator, no account.
+Runs Quest VR games from their `.apk` on a Windows PC, on a normal monitor with mouse and keyboard, or in a PC VR headset. No Android emulator, no account.
 
 [Website](https://scratchygh.github.io/apkvr/) | [Download](https://github.com/ScratchyGH/apkvr/releases/latest)
 
@@ -9,8 +9,17 @@ Based on Refract: https://github.com/MIXIDtheSilly/Refract
 ## Use
 
 1. Open `apkvr.exe` and press **Download** once. It fetches Android 14 system files from Google (700 MB, 480 MB kept).
-2. Drop an `.apk` on it, with its `.obb` files if it has any. Folders, `.zip`, `.xapk`, `.apks` and `.apkm` files work too.
-3. Press **Play**, and the mouse goes to the game. `Esc` frees it, a click takes it back. The keys are on the Controls page.
+2. Drop an `.apk` on it. If the game has an `.obb`, drop both together or one after the other, in any order: the `.obb` finds its game by its name, and a renamed one goes to the game it comes with. **More**, **Add .obb file** does it by hand. Folders, `.zip`, `.xapk`, `.apks` and `.apkm` files work too.
+3. Press **Flat monitor** and the mouse goes to the game, or press **VR headset** to play in one. `Esc` frees it, a click takes it back. The keys are on the Controls page.
+
+## In a VR headset
+
+**VR headset** plays the game in any PC VR headset with an OpenXR runtime: SteamVR headsets like the Index and Vive, Windows Mixed Reality, and a Quest through Quest Link, Air Link or Steam Link.
+
+1. Connect the headset and start SteamVR or Quest Link. It has to be the active OpenXR runtime, which both have a button for in their settings.
+2. Press **VR headset**. A loading card floats in front of you until the game draws something.
+
+The game gets the real position of your head and hands, the buttons, sticks and triggers, and vibration goes back to the controllers. It draws for the headset's own lenses, eye distance and refresh rate, and every picture is shown with the head position it was drawn for, so the headset can correct for delay. Movement types are not used there, you move the way the game was made. The window on the PC shows the left eye. Graphics are remembered separately for monitor and headset.
 
 ## DirectLoad
 
@@ -22,9 +31,15 @@ Plug a Quest or Pico into the PC with a USB cable and its games land in your lib
 
 After that apkvr copies new games and updates by itself whenever the headset is plugged in. The switch on the page turns that off. If Windows has no driver for the headset, the page says so and links to Meta's.
 
+A new game brings its progress along when the headset hands it out: the files in `Android/data` on its storage. **Get progress** fetches them again later and keeps the ones from the PC in `save-before`. Progress a game keeps in its private storage or online can't be copied.
+
 **Save APK** writes a game back out as an unchanged `.apk`. A game with several files is saved as a folder with its `.apk` files and its `.obb` data.
 
 Games that cost money on the Meta store are not copied. They stay on the headset and give no strike. Nothing on the headset is changed.
+
+## Search
+
+Type in the library and it shows matching games from all folders. `Enter` starts the first one, `Esc` clears it.
 
 ## Folders
 
@@ -68,9 +83,11 @@ Games that ask for the microphone get it. Settings has the device, volume and a 
 
 `F8` saves a picture to `Pictures\ApkVR`. `F9` starts and stops an MP4 with the PC's sound in `Videos\ApkVR`.
 
-## Your Meta account
+## You and your Meta account
 
-The round button next to the tabs opens Meta's website, where you can sign in and get free games onto your headset. DirectLoad then copies them to the PC. Games on the PC don't see that sign-in: Meta gives it to games through the headset's own system only.
+The round button next to the tabs holds your name for games that show Meta names, the state of your headset and a link to Meta's website, where you can pick free games for the headset.
+
+Games on the PC don't see a Meta sign-in. Meta gives it to a game only inside the headset, and a game's server checks it with Meta. ApkVR doesn't imitate it, so online games that check it may turn you away.
 
 ## Saves, space and updates
 
@@ -135,7 +152,9 @@ The `.apk` is never changed.
 
 ## Look and speed
 
-Settings, Glass effects switches between full glass and a light version. Auto uses the light one when the graphics card is slow. Every launched game shows a small "Launched With ApkVR" mark in the bottom left corner. A speed and memory counter can be turned on in Settings.
+Settings, Glass effects switches between full glass and a light version. Auto uses the light one when the graphics card is slow. While a game starts, the loading screen stays until the game draws something, up to two minutes. A click looks behind it. Compiled shaders of 64-bit games are kept, so later starts are quicker.
+
+Every launched game shows a small "Launched With ApkVR" mark in the bottom left corner. A speed and memory counter can be turned on in Settings.
 
 `logs/start.txt` holds how long the app took to open, `logs/<game>.screen.txt` how long the game window and the engine took.
 
@@ -160,6 +179,7 @@ Needs mingw-w64 with zlib, a JDK 27, the NDK and:
 - [Dear ImGui](https://github.com/ocornut/imgui) and [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers)
 - the unpacked [Refract 1.0.2 win64 release](https://github.com/MIXIDtheSilly/Refract/releases/tag/v1.0.2)
 - Refract's source at `ddef6e6` with `patches/refract.patch`
+- [OpenXR-SDK](https://github.com/KhronosGroup/OpenXR-SDK) 1.1.65, fetched by the script when `OPENXR` is not set
 - [dex2jar 2.4.38](https://github.com/ThexXTURBOXx/dex2jar/tree/2.4.38) with `patches/dex2jar.patch`
 
 `parts/` holds the files made from the patched sources: `libopenxr_runtime.so` and `libvrapiimpl.so` (Refract's `android-runtime` for arm64-v8a), `apkvr_audio.dll` (`src/audio.cpp`), `refract-android.jar` (Refract's `native/java` and `java/gl`, then `java/Stubs.java`), `libvulkan.so` (`guest/build.sh`), `gl/` (`guest/gl/build.sh` with the arm64 ANGLE libraries from Google's Android 14 emulator image), `runtime32/` (`libarm32.so`, `proxy`, `libvulkan.so` and `libGLES*.so` from arm32on64-lite, the other system libraries from the arm32on64 0.5.0 release with their debug symbols stripped, and Refract's `android-runtime`, `platform-sdk/native` and driver built for armeabi-v7a), `driver.jar` and `prepare.jar` (`java/Prepare.java`, Refract's `ShimBuilder.java` and the patched dex2jar class).

@@ -4,10 +4,13 @@
 #include <android/log.h>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -18,6 +21,10 @@ HOST(vkCreateImage);HOST(vkDestroyImage);HOST(vkCreateImageView);HOST(vkCreateSa
 HOST(vkCmdPipelineBarrier);HOST(vkCmdPipelineBarrier2);HOST(vkCmdPipelineBarrier2KHR);HOST(vkCmdWaitEvents);HOST(vkCmdWaitEvents2);HOST(vkCmdWaitEvents2KHR);HOST(vkCmdSetEvent2);HOST(vkCmdSetEvent2KHR);
 HOST(vkCmdCopyBufferToImage);HOST(vkCmdCopyBufferToImage2);HOST(vkCmdCopyBufferToImage2KHR);HOST(vkCmdCopyImageToBuffer);HOST(vkCmdCopyImageToBuffer2);HOST(vkCmdCopyImageToBuffer2KHR);
 HOST(vkCmdCopyImage);HOST(vkCmdCopyImage2);HOST(vkCmdCopyImage2KHR);HOST(vkCmdBlitImage);HOST(vkCmdBlitImage2);HOST(vkCmdBlitImage2KHR);HOST(vkAllocateMemory);
+HOST(vkCreateGraphicsPipelines);HOST(vkCreateComputePipelines);HOST(vkDestroyDevice);
+extern "C" std::remove_pointer_t<PFN_vkCreatePipelineCache> vkCreatePipelineCache;
+extern "C" std::remove_pointer_t<PFN_vkGetPipelineCacheData> vkGetPipelineCacheData;
+extern "C" std::remove_pointer_t<PFN_vkDestroyPipelineCache> vkDestroyPipelineCache;
 struct Limits{int texture=0,filter=0,samples=0;};
 static const Limits& limits(){
 static const Limits v=[]{
@@ -237,6 +244,93 @@ OUT void vkCmdCopyImage2(VkCommandBuffer c,const VkCopyImageInfo2* i){copied(hos
 OUT void vkCmdCopyImage2KHR(VkCommandBuffer c,const VkCopyImageInfo2* i){copied(host_vkCmdCopyImage2KHR,c,i);}
 OUT void vkCmdBlitImage2(VkCommandBuffer c,const VkBlitImageInfo2* i){copied(host_vkCmdBlitImage2,c,i);}
 OUT void vkCmdBlitImage2KHR(VkCommandBuffer c,const VkBlitImageInfo2* i){copied(host_vkCmdBlitImage2KHR,c,i);}
+struct Shelf{
+std::mutex door;
+VkDevice device=VK_NULL_HANDLE;
+VkPipelineCache cache=VK_NULL_HANDLE;
+std::atomic<uint32_t> made{0};
+uint32_t kept=0;
+bool tried=false,working=false;
+char file[128]{};
+};
+static Shelf shelf;
+static void keepShelf(){
+std::lock_guard g(shelf.door);
+uint32_t now=shelf.made;
+if(!shelf.cache||now==shelf.kept)return;
+size_t n=0;
+VkResult r=vkGetPipelineCacheData(shelf.device,shelf.cache,&n,nullptr);
+if(r!=VK_SUCCESS||n<32||n>(256u<<20)){__android_log_print(ANDROID_LOG_INFO,"apkvr","shaders not kept: %d, %zu bytes",(int)r,n);shelf.kept=now;return;}
+std::vector<char> b(n);
+if(vkGetPipelineCacheData(shelf.device,shelf.cache,&n,b.data())!=VK_SUCCESS)return;
+char part[140];
+snprintf(part,sizeof(part),"%s.part",shelf.file);
+FILE* f=fopen(part,"wb");
+if(!f){__android_log_print(ANDROID_LOG_INFO,"apkvr","shaders not kept: %s",strerror(errno));shelf.kept=now;return;}
+bool ok=fwrite(b.data(),1,n,f)==n;
+ok=!fclose(f)&&ok;
+if(ok&&!rename(part,shelf.file)){
+shelf.kept=now;
+__android_log_print(ANDROID_LOG_INFO,"apkvr","shaders kept: %u pipelines, %zu KB",now,n>>10);
+}else remove(part);
+}
+static VkPipelineCache shelfFor(VkDevice d,VkPipelineCache own){
+std::lock_guard g(shelf.door);
+if(!shelf.tried){
+shelf.tried=true;
+char dir[PROP_VALUE_MAX]{};
+__system_property_get("debug.refract.apkvr_shaders",dir);
+if(!*dir)return own;
+snprintf(shelf.file,sizeof(shelf.file),"%s/apkvr-shaders.bin",dir);
+std::vector<char> b;
+if(FILE* f=fopen(shelf.file,"rb")){
+fseek(f,0,SEEK_END);
+long n=ftell(f);
+fseek(f,0,SEEK_SET);
+if(n>=32&&n<=(256<<20)){
+b.resize((size_t)n);
+if(fread(b.data(),1,b.size(),f)!=b.size())b.clear();
+}
+fclose(f);
+}
+VkPipelineCacheCreateInfo c{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,nullptr,0,b.size(),b.data()};
+if(vkCreatePipelineCache(d,&c,nullptr,&shelf.cache)!=VK_SUCCESS){
+c.initialDataSize=0;
+c.pInitialData=nullptr;
+if(vkCreatePipelineCache(d,&c,nullptr,&shelf.cache)!=VK_SUCCESS)shelf.cache=VK_NULL_HANDLE;
+}
+shelf.device=d;
+__android_log_print(ANDROID_LOG_INFO,"apkvr","shaders from last time: %zu KB",b.size()>>10);
+if(shelf.cache&&!shelf.working){
+shelf.working=true;
+std::thread([]{for(;;){std::this_thread::sleep_for(std::chrono::seconds(6));keepShelf();}}).detach();
+}
+}
+return shelf.cache&&shelf.device==d?shelf.cache:own;
+}
+OUT VkResult vkCreateGraphicsPipelines(VkDevice d,VkPipelineCache c,uint32_t n,const VkGraphicsPipelineCreateInfo* i,const VkAllocationCallbacks* a,VkPipeline* p){
+VkResult r=host_vkCreateGraphicsPipelines(d,shelfFor(d,c),n,i,a,p);
+shelf.made+=n;
+return r;
+}
+OUT VkResult vkCreateComputePipelines(VkDevice d,VkPipelineCache c,uint32_t n,const VkComputePipelineCreateInfo* i,const VkAllocationCallbacks* a,VkPipeline* p){
+VkResult r=host_vkCreateComputePipelines(d,shelfFor(d,c),n,i,a,p);
+shelf.made+=n;
+return r;
+}
+OUT void vkDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
+{
+std::lock_guard g(shelf.door);
+if(shelf.device==d){
+if(shelf.cache)vkDestroyPipelineCache(d,shelf.cache,nullptr);
+shelf.cache=VK_NULL_HANDLE;
+shelf.device=VK_NULL_HANDLE;
+shelf.tried=false;
+shelf.kept=0;
+}
+}
+host_vkDestroyDevice(d,a);
+}
 OUT PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance,const char*);
 OUT PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice,const char*);
 static PFN_vkVoidFunction mine(const char* name){

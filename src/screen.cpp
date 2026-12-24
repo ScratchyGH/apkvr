@@ -3,6 +3,7 @@
 #include "shaders.h"
 #include "glass.h"
 #include "capture.h"
+#include "vr.h"
 #include <dxgi1_3.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -17,6 +18,10 @@ HANDLE frameReady=CreateEventW(nullptr,FALSE,FALSE,nullptr);
 std::atomic<int> shownFrames{0};
 std::atomic<bool> pictureBroken{false},sharing{false};
 int waitForScreen;
+std::atomic<bool> pictureDark{true},pictureLit{false};
+static ComPtr<ID3D11Texture2D> strip;
+static UINT stripWide;
+static bool stripFull;
 std::string gameName;
 static ComPtr<ID3D11Texture2D> peek[3];
 static UINT peekW,peekH;
@@ -171,6 +176,8 @@ return target!=nullptr;
 }
 static void destroy(){
 for(auto& p:peek)p.Reset();
+strip.Reset();
+stripFull=false;
 if(guiReady)ImGui_ImplDX11_Shutdown();
 guiReady=false;
 stopGlass();
@@ -305,6 +312,7 @@ if(!gpu){
 uint64_t eye=(uint64_t)h.width*h.height*4;
 if(h.format!=1||!h.layers||frameBytes.size()<eye*std::min(h.layers,2u)||!prepare(p,h.width,h.height,DXGI_FORMAT_R8G8B8A8_TYPELESS))return false;
 r.queued=false;
+if(vrOn())vrTakePixels(h,view,quads,frameBytes.data());
 for(UINT i=0;i<std::min(h.layers,2u);i++)context->UpdateSubresource(p.texture.Get(),i,nullptr,frameBytes.data()+eye*i,h.width*4,0);
 publish(p,!quads,aspect,nullptr,!quads);
 return true;
@@ -339,6 +347,7 @@ SharedPair hold=*pair;
 auto c=copyContext;
 auto q=finished;
 g.unlock();
+if(vrOn()&&!vrTakeShared(f.session,h,view,quads,layout?&layout->header:nullptr,layout?layout->panels:std::vector<AtlasPanel>())){pictureBroken=true;return false;}
 if(b.copyLock->AcquireSync(0,1000)!=S_OK)return false;
 for(UINT i=0;i<2;i++)c->CopySubresourceRegion(b.copy.Get(),0,i*h.width,0,0,hold.eye[i].Get(),0,nullptr);
 b.copyLock->ReleaseSync(0);
@@ -357,6 +366,40 @@ r.latest=slot;
 r.queued=true;
 publish(p,false,aspect,layout,!quads);
 return true;
+}
+static void feelLight(const Picture& p){
+constexpr UINT rows=24;
+static int64_t last;
+int64_t t=nowNs();
+if(stripFull){
+D3D11_MAPPED_SUBRESOURCE m{};
+if(FAILED(context->Map(strip.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m)))return;
+int bright=0,all=0;
+for(UINT y=0;y<rows;y++){
+auto* q=(const uint8_t*)m.pData+(size_t)y*m.RowPitch;
+for(UINT x=0;x<stripWide;x+=3,all++)bright+=std::max({q[x*4],q[x*4+1],q[x*4+2]})>26;
+}
+context->Unmap(strip.Get(),0);
+stripFull=false;
+bool dark=bright*400<all;
+pictureDark=dark;
+if(!dark)pictureLit=true;
+}
+if(t-last<200000000||!p.texture||p.width<16||p.height<rows)return;
+last=t;
+if(!strip||stripWide!=p.width){
+D3D11_TEXTURE2D_DESC s{p.width,rows,1,1,p.format==DXGI_FORMAT_B8G8R8A8_TYPELESS?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ,0};
+strip.Reset();
+if(FAILED(device->CreateTexture2D(&s,nullptr,&strip))){pictureDark=false;pictureLit=true;return;}
+stripWide=p.width;
+}
+UINT high=p.atlas&&p.atlas->header.height?std::min<UINT>(p.atlas->header.height,p.height):p.height;
+for(UINT i=0;i<rows;i++){
+UINT y=(UINT)((i+.5f)*high/rows);
+D3D11_BOX b{0,y,0,p.width,y+1,1};
+context->CopySubresourceRegion(strip.Get(),0,0,i,0,p.texture.Get(),0,&b);
+}
+stripFull=true;
 }
 static void record(){
 bool shot=wantPicture,film=recording;
@@ -477,6 +520,7 @@ if(!p.atlas||p.atlas->header.width)context->Draw(3,0);
 if(p.atlas&&!p.atlas->panels.empty())drawPanels(p,*p.atlas);
 ID3D11ShaderResourceView* none=nullptr;
 context->PSSetShaderResources(0,1,&none);
+feelLight(p);
 }
 if(guiReady){
 ImGui_ImplDX11_NewFrame();

@@ -23,7 +23,7 @@ struct ApkInfo{
 std::string package,version,label,icon,engine,reason;
 int64_t code=0;
 Move move=Move::sticks;
-bool detected=false,arm=false,old=false,vr=false,mic=false;
+bool detected=false,arm=false,old=false,vr=false,mic=false,obb=false;
 int target=32;
 std::map<std::string,std::string> properties;
 };

@@ -5,6 +5,7 @@
 #include "motion.h"
 #include "screen.h"
 #include "sound.h"
+#include "vr.h"
 #include "capture.h"
 #include <psapi.h>
 #include <mmsystem.h>
@@ -40,10 +41,14 @@ static_assert(sizeof(WireFrame)==2600&&sizeof(WireRumble)==24);
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
 static HWND window;
 static std::string package,label;
-static bool quiet,counter;
+static std::atomic<bool> revealed{false},impatient{false};
+static int64_t startedAt;
+static bool quiet,counter,inHeadset;
+static VrEyes eyes;
 static std::atomic<uint64_t> used{0};
 static void retitle(){
 std::string s=label;
+if(inHeadset)s+="  (in the headset)";
 if(quiet)s+="  (mic muted)";
 if(recording)s+="  (recording)";
 SetWindowTextW(window,wide(s).c_str());
@@ -146,6 +151,46 @@ pose=f;
 Sleep(4);
 }
 }
+static WireSpeed speed(Vec v,Vec w,uint32_t flags){return {(flags&3)==3?3ull:0ull,{v.x,v.y,v.z},{w.x,w.y,w.z}};}
+static void followHeadset(const VrState& s){
+static uint64_t frameNumber;
+WireFrame f{};
+f.magic=0x54434652;
+f.version=6;
+f.type=1;
+f.frameNumber=++frameNumber;
+f.time=(uint64_t)nowNs();
+f.head=wire(s.head);
+f.headFlags=s.headFlags;
+f.origin=wire(s.origin);
+f.originFlags=15;
+f.period=s.period;
+f.width=eyeWidth;
+f.height=eyeHeight;
+f.reserved5=(uint32_t)(level+1)|(uint32_t)std::clamp(100*qualities[level].scale/qualities[launched].scale,20,200)<<8;
+f.originSpeed.flags=3;
+f.headSpeed=speed(s.headMove,s.headTurn,s.headFlags);
+for(int i=0;i<2;i++){
+f.grip[i]=wire(s.grip[i]);
+f.aim[i]=wire(s.aim[i]);
+f.gripFlags[i]=s.gripFlags[i];
+f.aimFlags[i]=s.aimFlags[i];
+f.aimActive[i]=s.held[i];
+f.input[i]={s.held[i]?1u:0u,s.buttons[i],s.trigger[i],s.squeeze[i],s.stick[i].x,s.stick[i].y};
+f.gripSpeed[i]=speed(s.gripMove[i],s.gripTurn[i],s.gripFlags[i]);
+f.aimSpeed[i]=speed(s.aimMove[i],s.aimTurn[i],s.aimFlags[i]);
+if(s.trigger[i]>.8f&&shownFrames&&!revealed&&nowNs()-startedAt>45000000000LL)impatient=true;
+}
+std::lock_guard<std::mutex> g(poseLock);
+pose=f;
+}
+static std::string lenses(){
+char s[92];
+auto& f=eyes.fov;
+auto k=[](float v){return (int)std::lround(v*1000);};
+snprintf(s,sizeof(s),"%d,%d,%d,%d,%d,%d,%d,%d,%d",k(f[0][0]),k(f[0][1]),k(f[0][2]),k(f[0][3]),k(f[1][0]),k(f[1][1]),k(f[1][2]),k(f[1][3]),(int)std::lround(eyes.half*100000));
+return s;
+}
 static void servePoses(SOCKET server){
 for(;;){
 SOCKET s=accept(server,nullptr,nullptr);
@@ -179,7 +224,7 @@ WireRumble h;
 memcpy(&h,back.data(),sizeof(h));
 if(h.magic!=0x54504852){back.erase(0,1);continue;}
 back.erase(0,sizeof(h));
-for(int i=0;i<2;i++)if(h.hand==i||h.hand==2)rumble(i,h.stop?0:h.amplitude,h.stop?0:h.duration);
+for(int i=0;i<2;i++)if(h.hand==i||h.hand==2){if(inHeadset)vrRumble(i,h.stop?0:h.amplitude*controls.vibration,h.stop?0:h.duration);else rumble(i,h.stop?0:h.amplitude,h.stop?0:h.duration);}
 }
 }
 }
@@ -254,7 +299,8 @@ switch(m){
 case WM_CLOSE:closing=true;capture(false);ShowWindow(h,SW_HIDE);PostQuitMessage(0);return 0;
 case WM_SIZE:if(w!=SIZE_MINIMIZED)resized=true;return 0;
 case WM_GETMINMAXINFO:((MINMAXINFO*)l)->ptMinTrackSize={480,320};return 0;
-case WM_LBUTTONDOWN:if(!controls.captured)capture(true);return 0;
+case WM_LBUTTONDOWN:if(shownFrames&&!revealed){impatient=true;return 0;}
+if(!controls.captured&&!inHeadset)capture(true);return 0;
 case WM_KILLFOCUS:capture(false);break;
 case WM_MOUSEWHEEL:controls.wheel+=GET_WHEEL_DELTA_WPARAM(w);return 0;
 case WM_ERASEBKGND:return 1;
@@ -290,7 +336,6 @@ return DefWindowProcW(h,m,w,l);
 static float S(float v){return std::round(v*dpi);}
 static ImVec2 measure(ImFont* f,const std::string& s){return f->CalcTextSizeA(f->LegacySize,FLT_MAX,0,s.c_str());}
 static std::atomic<int64_t> openedAt{0};
-static int64_t startedAt;
 static int usual;
 static bool hudMoving;
 static Look clear(float radius,float seen){
@@ -318,7 +363,7 @@ auto* d=ImGui::GetForegroundDrawList();
 const ImU32 white=IM_COL32(233,232,226,255),dim=IM_COL32(208,207,200,255);
 auto tint=[](ImU32 c,float a){return (c&0xffffff)|((ImU32)(std::clamp(a,0.0f,1.0f)*(c>>24)+.5f)<<24);};
 auto say=[&](ImFont* f,float x,float y,ImU32 c,const std::string& s,float a=1){d->AddText(f,f->LegacySize,{std::round(x),std::round(y)},tint(c,a),s.c_str());};
-if(!shownFrames)openedAt=0;
+if(!revealed)openedAt=0;
 else if(!openedAt)openedAt=t;
 float open=openedAt?std::min(1.0f,(t-openedAt)/1.25e9f):0;
 if(Motion::still&&open>0)open=1;
@@ -354,11 +399,11 @@ drawGlass(d,a,b,g);
 }
 }else drawLogo(d,{W/2-half*.56f,cy-half*.42f},half*1.12f,tint(white,gone));
 double spent=(t-startedAt)/1e9;
-std::string s=!status.empty()?status:linked?"Opening":spent<1.5?"Starting the engine":!usual&&spent>12?"The first start of a game takes the longest":"Loading";
+std::string s=!status.empty()?status:shownFrames?spent>45?inHeadset?"Still loading. Pull a trigger to look anyway":"Still loading. Click to look anyway":"The game is loading":linked?"Opening":spent<1.5?"Starting the engine":!usual&&spent>12?"The first start of a game takes the longest":"Loading";
 centre(title,44*k,cy+half*2,white,label);
 centre(body,21*k,cy+half*2+62*k,dim,s);
-float part=linked?1:usual?(float)std::min(.96,spent*1000/usual*.94):(float)(.93*(1-std::exp(-spent/28)));
-part=Motion::glide("load",part,linked?14:5,0);
+float part=usual?(float)std::min(.96,spent*1000/usual*.94):(float)(.93*(1-std::exp(-spent/28)));
+part=Motion::glide("load",part,5,0);
 float w=std::round(400*k),x=std::round((W-w)/2),y=std::round(cy+half*2+120*k),h=std::round(16*k),m=std::max(2.0f,std::round(2.5f*k));
 copyBehind(d);
 Look g=clear(0,gone);
@@ -446,13 +491,23 @@ launched=level.load();
 drops=0;
 eyeHeight=std::max(240,baseHeight*quality.scale/100)&~7;
 eyeWidth=(eyeHeight*16/9)&~7;
+if(inHeadset){
+eyeWidth=std::max<int>(240,(int)((int64_t)eyeHeight*eyes.width/std::max(1u,eyes.height)))&~7;
+command+=L" --prop debug.refract.apkvr_eyes="+wide(lenses());
+}
 if(level)command+=L" --prop debug.refract.apkvr_limits="+std::to_wstring(quality.texture)+L","+std::to_wstring(quality.filter)+L","+std::to_wstring(quality.samples);
 command+=L" --prop debug.refract.hfov="+std::to_wstring(std::clamp(setting(L"fov",100),70,120));
 bool listed=loadGame(package,L"store")=="free";
+std::string who=playerName();
+if(!who.empty())command+=L" --prop debug.refract.platform.user_name="+wide(who)+L" --prop debug.refract.platform.display_name="+wide(who);
+command+=L" --prop debug.refract.apkvr_shaders=/data/user/0/"+wide(package)+L"/code_cache";
+fs::create_directories(saves/L"user"/L"0"/path8(package)/L"code_cache",ec);
 if(listed)command+=L" --prop debug.refract.platform.owned."+wide(package)+L"=1";
 if(fs::path libs=app/L"lib"/L"arm64";fs::exists(libs/L"libarm32.so",ec)){
 std::ofstream f(libs/L"apkvr.props",std::ios::binary|std::ios::trunc);
 f<<"debug.refract.host_addr=127.0.0.1\ndebug.refract.runtime_name=Oculus\ndebug.refract.hfov="<<std::clamp(setting(L"fov",100),70,120)<<"\n";
+if(inHeadset)f<<"debug.refract.apkvr_eyes="<<lenses()<<"\n";
+if(!who.empty())f<<"debug.refract.platform.user_name="<<who<<"\ndebug.refract.platform.display_name="<<who<<"\n";
 if(listed)f<<"debug.refract.platform.owned."<<package<<"=1\n";
 fs::create_directories(saves/L"user"/L"0"/path8(package)/L"code_cache",ec);
 }
@@ -496,6 +551,7 @@ if(!shownFrames&&(has("UnknownHostException")||has("Unable to resolve host")))re
 if(std::string need=after(log,"NoClassDefFoundError: ");!need.empty()||!(need=after(log,"ClassNotFoundException: ")).empty())return {label+" needs a part of Android that ApkVR doesn't have yet ("+need+"). Copy report has what's needed to fix it.",false,false,"trouble"};
 if(!shownFrames&&has("cannot locate symbol"))return {label+" needs a system function that ApkVR doesn't have yet ("+after(log,"cannot locate symbol ")+"). Copy report has what's needed to fix it.",false,false,"trouble"};
 if(!shownFrames&&has("last activity closed"))return {label+" closed itself while starting. Some games do that when they need an update, a sign-in or a real Quest. Copy report shows its last steps.",false,false,"trouble"};
+if(!shownFrames&&has("(unmapped)")&&has("/libunity.so+0x")&&!has("I/Unity("))return {label+" stopped itself inside its own engine file, before the game began. That is how games with built-in protection usually react when they aren't on a real Quest. ApkVR doesn't get around that.",false,false,"quest"};
 std::string e=after(log,"Fatal signal ");
 if(e.empty())e=after(log,"FATAL EXCEPTION");
 bool link=e.empty();
@@ -504,12 +560,12 @@ if(!e.empty())return {label+" crashed: "+e,!link};
 return {shownFrames?label+" crashed while it was running. Copy report has the details.":label+" stopped while starting, before it drew a picture. Copy report has the details.",true};
 }
 static void remember(){
-saveGame(package,pinned?L"graphics":L"level",std::to_string(level));
+saveGame(package,pinned?L"graphics":inHeadset?L"vrlevel":L"level",std::to_string(level));
 }
 static void announce(const std::string& head){
 fprintf(stderr,"graphics: %s, %s\n",head.c_str(),describe(level).c_str());
 }
-int playGame(const std::string& id){
+int playGame(const std::string& id,bool headset){
 if(banned())return 1;
 package=id;
 label=loadGame(id,L"name");
@@ -590,16 +646,44 @@ int shownAt=(int)((nowNs()-opened)/1000000);
 drawScreen(hud);
 probe.join();
 if(!hardware.vulkan){ShowWindow(window,SW_HIDE);report("This PC's graphics card has no Vulkan driver. Update the driver, or install Edge or Chrome so apkvr can draw with the processor instead.");ExitProcess(1);}
+if(headset){
+status="Starting your headset";
+std::string why;
+std::atomic<bool> stop{false},over{false};
+bool good=false;
+std::thread t([&]{CoInitializeEx(nullptr,COINIT_MULTITHREADED);good=vrOpen(eyes,why,stop);over=true;});
+while(!over){
+MSG m;
+while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message==WM_QUIT)stop=true;TranslateMessage(&m);DispatchMessageW(&m);}
+drawScreen(hud);
+Sleep(15);
+}
+t.join();
+status.clear();
+if(!good||stop){
+ShowWindow(window,SW_HIDE);
+if(!stop)report(why);
+vrClose();
+fflush(stderr);
+ExitProcess(stop?0:1);
+}
+inHeadset=true;
+refresh=eyes.refresh;
+startedAt=nowNs();
+retitle();
+}
 baseHeight=std::clamp(setting(L"resolution",900)*std::clamp(setting(L"scale",100),40,200)/100,360,3000);
+if(inHeadset)baseHeight=std::clamp((int)eyes.height*std::clamp(setting(L"scale",100),40,200)/100,480,3600);
 if(hardware.software)baseHeight=std::min(baseHeight,720);
 if(loadGame(id,L"gpu")!=hardware.name){
 saveGame(id,L"gpu",hardware.name);
 saveGame(id,L"level","");
+saveGame(id,L"vrlevel","");
 }
 int glass=setting(L"glass",0);
 Motion::plain=glass==2||(!glass&&hardware.software&&GetEnvironmentVariableW(L"APKVR_GLASS",nullptr,0)==0);
 int all=setting(L"graphics",9);
-std::string own=loadGame(id,L"graphics"),learned=loadGame(id,L"level");
+std::string own=loadGame(id,L"graphics"),learned=loadGame(id,inHeadset?L"vrlevel":L"level");
 pinned=!own.empty()||all<=lowest;
 level=std::clamp(!own.empty()?atoi(own.c_str()):all<=lowest?all:learned.empty()?hardware.level:atoi(learned.c_str()),0,lowest);
 fprintf(stderr,"hardware: %s, %d MB graphics memory, %d MB memory%s\n",hardware.name.c_str(),(int)(hardware.video>>20),(int)(hardware.memory>>20),hardware.software?", drawing on the processor":"");
@@ -607,7 +691,8 @@ fprintf(stderr,"graphics: %s%s\n",describe(level).c_str(),pinned?", chosen by yo
 RAWINPUTDEVICE d{1,2,0,window};
 RegisterRawInputDevices(&d,1,sizeof(d));
 controls.window=window;
-std::thread(samplePoses).detach();
+if(inHeadset)vrRun(followHeadset,[]{PostMessageW(window,WM_CLOSE,0,0);});
+else std::thread(samplePoses).detach();
 std::thread(servePoses,poses).detach();
 std::thread(serveFrames,frames).detach();
 bool compatible=hardware.software||setting(L"compatible",0)||loadGame(id,L"compatible")=="1";
@@ -624,12 +709,14 @@ std::ifstream f(p,std::ios::binary);
 for(uint64_t n=0;f&&n<(1500ull<<20)&&!closing;n+=b.size())f.read(b.data(),(std::streamsize)b.size());
 }
 }).detach();
+int64_t revealedAt=0,darkFrom=0;
 int64_t begin=nowNs(),firstShown=0,lastShown=0,lastCheck=0,gap=0;
 int seen=0,retries=0,proving=-1;
 bool noticed=false,live=loadGame(id,L"engine").rfind("Unity",0)==0,crowded=false;
 std::string original;
 tuner.refresh=refresh;
 tuner.leap=!live;
+tuner.strict=inHeadset;
 tuner.restart(level);
 auto relaunch=[&](const std::string& why){
 fprintf(stderr,"graphics: %s Restarting with %s\n",why.c_str(),describe(level).c_str());
@@ -646,6 +733,9 @@ linked=false;
 firstShown=lastShown=0;
 seen=0;
 noticed=false;
+revealed=impatient=pictureLit=false;
+pictureDark=true;
+revealedAt=darkFrom=0;
 tuner.restart(level);
 begin=startedAt=nowNs();
 return startEngine(compatible);
@@ -654,7 +744,7 @@ std::string text;
 MSG msg{};
 while(msg.message!=WM_QUIT){
 HANDLE wait[]{frameReady,engine.running};
-bool moving=!shownFrames||hudMoving||controls.captured;
+bool moving=!revealed||hudMoving||controls.captured;
 DWORD got=MsgWaitForMultipleObjects(2,wait,FALSE,moving?(nowNs()<rested?(DWORD)((rested-nowNs())/1000000+1):8):200,QS_ALLINPUT);
 while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
 if(msg.message==WM_QUIT)break;
@@ -721,17 +811,41 @@ SetProcessWorkingSetSize(engine.running,(SIZE_T)-1,(SIZE_T)-1);
 if(int n=shownFrames;n!=seen){
 if(!firstShown){
 firstShown=t;
-saveGame(id,L"loading",std::to_string((t-begin)/1000000));
 }
 if(lastShown)gap=std::max(gap,t-lastShown);
 lastShown=t;
 seen=n;
 }
-if(shownFrames&&!noticed){
+if(firstShown){
+if(!pictureDark)darkFrom=0;
+else if(!darkFrom)darkFrom=t;
+if(!revealed&&(pictureLit&&!pictureDark||impatient||t-firstShown>120000000000LL)){
+revealed=true;
+if(!revealedAt){
+revealedAt=t;
+if(pictureLit){
+saveGame(id,L"loading",std::to_string((t-begin)/1000000));
+fprintf(stderr,"start: first frame after %lld ms, first picture after %lld ms\n",(long long)((firstShown-begin)/1000000),(long long)((t-begin)/1000000));
+}else fprintf(stderr,"start: shown while still black\n");
+}
+}else if(revealed&&!impatient&&darkFrom&&t-darkFrom>2500000000LL&&t-firstShown<120000000000LL)revealed=false;
+}
+if(inHeadset){
+vrReveal(revealed);
+static int64_t told;
+if(!revealed&&t-told>400000000){
+told=t;
+double spent=(t-startedAt)/1e9;
+std::string s=!status.empty()?status:shownFrames&&spent>45?"Still loading. Pull a trigger to look anyway":usual&&spent*1000<usual?"Loading, "+std::to_string(std::max(1,(int)((usual-spent*1000)/1000)))+" seconds to go":spent>12&&!usual?"The first start of a game takes the longest":"Loading";
+fs::path icon=home()/L"games"/path8(id+".img");
+vrCard(label,s,icon.wstring());
+}
+}
+if(revealed&&!noticed){
 noticed=true;
 status.clear();
 if(level&&!pinned)announce(hardware.software?"No graphics card found, drawing with the processor":"Graphics set for this PC");
-if(GetForegroundWindow()==window)capture(true);
+if(GetForegroundWindow()==window&&!inHeadset)capture(true);
 }
 if(proving>=0&&firstShown&&t-firstShown>20000000000LL){proving=-1;remember();}
 bool down=stepDown.exchange(false),up=stepUp.exchange(false);
@@ -749,7 +863,7 @@ if(!pinned&&t-lastCheck>1000000000){
 lastCheck=t;
 double since=lastShown?std::max(gap,t-lastShown)/1e9:0;
 gap=0;
-int before=level,n=tuner.update((t-begin)/1e9,seen,since);
+int before=level,n=tuner.update((t-begin)/1e9,revealed?seen:0,since);
 if(n<0&&!crowded&&firstShown&&level<lowest&&(memoryLeft()<(500ull<<20)||videoFull(engine.running))){
 crowded=true;
 n=std::min(lowest,level+2);
@@ -768,7 +882,7 @@ level=n;
 remember();
 if(tuner.limited)announce("This PC's processor is the limit, so graphics stay as they are");
 else if(live)announce("Lowered to keep the game smooth");
-else if(t-firstShown<90000000000LL&&retries<2){
+else if(revealedAt&&revealedAt-begin<25000000000LL&&t-revealedAt<60000000000LL&&retries<2){
 retries++;
 if(relaunch("Too slow."))continue;
 text="The engine could not start again.";
@@ -777,7 +891,7 @@ break;
 }
 }
 if(resized.exchange(false))resizeScreen();
-if(!IsIconic(window)&&(shownFrames||nowNs()>=rested)){
+if((!IsIconic(window)||inHeadset)&&(shownFrames||nowNs()>=rested)){
 int64_t begun=nowNs();
 drawScreen(hud);
 if(!shownFrames){
@@ -793,6 +907,7 @@ capture(false);
 stopClip();
 closeSound();
 finish(engine);
+if(inHeadset)vrClose();
 report(text);
 closeScreen();
 fflush(stderr);

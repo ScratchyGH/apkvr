@@ -25,7 +25,7 @@ template<class T>static T lazy(const wchar_t* dll,const char* name){return (T)(v
 #define BCryptFinishHash lazy<decltype(&BCryptFinishHash)>(L"bcrypt.dll","BCryptFinishHash")
 #define BCryptHashData lazy<decltype(&BCryptHashData)>(L"bcrypt.dll","BCryptHashData")
 #define BCryptOpenAlgorithmProvider lazy<decltype(&BCryptOpenAlgorithmProvider)>(L"bcrypt.dll","BCryptOpenAlgorithmProvider")
-static const char* coreVersion="refract-1.0.2-11";
+static const char* coreVersion="refract-1.0.2-13";
 static const wchar_t* imageUrl=L"/android/repository/sys-img/android/arm64-v8a-34_r04.zip";
 static const char* imageHash="d9f2011131919abe952814e041f16f317242c3fa";
 static const uint64_t imageSize=705115396;
@@ -301,6 +301,9 @@ fs::remove(zip,ec);
 bool download(const wchar_t* host,const std::wstring& path,uint64_t size,const std::string& what,const fs::path& target,const Tell& tell){return fetchAll(host,path.c_str(),size,what.c_str(),target,tell);}
 std::string fileHash(const fs::path& file){return digest(file,L"SHA256",32);}
 static bool isSample(const std::string& package);
+static std::string low(std::string s);
+long long libraryCode(const std::string& package);
+static void nameObbs(const std::string& package,long long code);
 struct Sample{const char *package,*name,*version,*engine,*move,*reason;long long size;const wchar_t *host,*link;const char *hash,*note;int room;bool old;};
 static const Sample samples[]{
 {"com.Icosa.OpenBrush","Open Brush","2.32.56","Unity","sticks","moveSpeed",308957292,L"github.com",L"/icosa-foundation/open-brush/releases/download/2.32.56/OpenBrush_Quest_2.32.56.apk","0acc94032449e42a088a56222b2c36fbed0e33d2b878fdcb7fd2ed2987b846a6","From the Open Brush project on GitHub. A free painting app, good for checking the picture and the controls.",1200,false},
@@ -419,6 +422,11 @@ fs::remove(file,ec);
 if(done.empty())throw std::runtime_error(bad.empty()?"The game could not be added.":bad[0]);
 return done[0];
 }
+static bool hasObb(const std::string& package){
+std::error_code ec;
+for(auto& f:fs::directory_iterator(home()/L"obb"/path8(package),ec)){std::error_code e;if(f.is_regular_file(e))return true;}
+return false;
+}
 std::vector<Game> library(){
 std::vector<Game> out;
 std::error_code ec;
@@ -446,6 +454,7 @@ g.group=groupOf(g.package);
 g.account=fs::exists(g.folder/L"lib"/L"arm64"/L"libovrplatformloader.so",e2);
 g.old=fs::exists(g.folder/L"lib"/L"arm64"/L"libarm32.so",e2);
 g.state=loadGame(g.package,L"state");
+g.lacksObb=loadGame(g.package,L"obb")=="1"&&!hasObb(g.package);
 out.push_back(std::move(g));
 }
 for(auto& f:fs::directory_iterator(home()/L"games",ec)){
@@ -574,6 +583,8 @@ for(auto& x:label)if(x=='\n'||x=='\r')x=' ';
 std::replace(apkPath.begin(),apkPath.end(),'\\','/');
 writeFacts(a,g.folder/L"app.properties",label,apkPath);
 saveGame(g.package,L"mic",a.mic?"1":"");
+saveGame(g.package,L"obb",a.obb?"1":"");
+nameObbs(g.package,a.code);
 if(!g.reason.empty()&&g.reason!="name")return;
 bool chosen=g.move!=g.found;
 saveGame(g.package,L"reason",a.reason);
@@ -590,7 +601,53 @@ saveGame(g.package,L"found",moveKey(better));
 saveGame(g.package,L"reason","controls");
 if(!chosen)saveGame(g.package,L"move",moveKey(better));
 }
-static std::string addGame(const fs::path& apk,const std::vector<fs::path>& files,const std::vector<fs::path>& splits,const Tell& tell){
+static std::string obbOwner(const fs::path& file){
+std::string s=utf8(file.filename()),n=low(s);
+if(!n.ends_with(".obb"))return "";
+s.resize(s.size()-4);
+size_t a=n.starts_with("main.")?5:n.starts_with("patch.")?6:0,b=a;
+while(a&&b<s.size()&&isdigit((unsigned char)s[b]))b++;
+if(!a||b==a||b>=s.size()||s[b]!='.')return "";
+s=s.substr(b+1);
+return s.find('.')==std::string::npos||s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")!=std::string::npos?"":s;
+}
+static void nameObbs(const std::string& package,long long code){
+fs::path store=home()/L"obb"/path8(package);
+std::error_code ec;
+for(std::string kind:{"main.","patch."}){
+fs::path want=store/path8(kind+std::to_string(code)+"."+package+".obb"),have;
+if(code<=0||fs::exists(want,ec))continue;
+for(auto& f:fs::directory_iterator(store,ec))if(std::string n=utf8(f.path().filename());n.starts_with(kind)&&n.ends_with("."+package+".obb"))have=f.path();
+if(!have.empty()&&!CreateHardLinkW(want.c_str(),have.c_str(),nullptr))fs::rename(have,want,ec);
+}
+}
+static void placeObbs(const std::string& package,long long code,const std::vector<fs::path>& files,const Tell& tell){
+fs::path store=home()/L"obb"/path8(package);
+std::error_code ec;
+CopyState tally{&tell,"Adding the .obb",0,0};
+for(auto& f:files)tally.total+=fs::file_size(f);
+auto space=fs::space(home(),ec);
+if(!ec&&space.available<tally.total+(200ull<<20))throw std::runtime_error("There is not enough free space for the .obb file.");
+fs::create_directories(store);
+int loose=0;
+for(auto& f:files){
+std::string name=utf8(f.filename());
+if(obbOwner(f).empty()){
+std::string kind=low(name).find("patch")!=std::string::npos||loose?"patch.":"main.";
+name=kind+std::to_string(std::max(1LL,code))+"."+package+".obb";
+loose++;
+}
+fs::path half=store/path8(name+".part"),to=store/path8(name);
+fs::remove(half,ec);
+bring(f,half,tally);
+tally.done+=fs::file_size(f);
+fs::remove(to,ec);
+fs::rename(half,to);
+}
+nameObbs(package,code);
+}
+void addObb(const std::string& package,const std::vector<fs::path>& files,const Tell& tell){placeObbs(package,libraryCode(package),files,tell);}
+static std::string addGame(const fs::path& apk,const std::vector<fs::path>& loose,const std::vector<fs::path>& files,const std::vector<fs::path>& splits,const Tell& tell){
 tell("Reading "+utf8(apk.filename()),0);
 ApkInfo a=readApk(apk);
 std::string abi="lib/arm64-v8a/";
@@ -712,6 +769,9 @@ saveGame(a.package,L"engine",a.engine);
 saveGame(a.package,L"reason",a.reason);
 saveGame(a.package,L"found",moveKey(a.move));
 saveGame(a.package,L"core",coreVersion);
+if(!loose.empty())placeObbs(a.package,a.code,loose,tell);
+nameObbs(a.package,a.code);
+saveGame(a.package,L"obb",a.obb?"1":"");
 saveGame(a.package,L"mic",a.mic?"1":"");
 saveGame(a.package,L"state","");
 std::thread([folder]{Sleep(4000);shrinkFolder(folder);}).detach();
@@ -804,6 +864,12 @@ save(g.folder/L"base.apk",target/(target.filename().wstring()+L".apk"));
 for(auto& f:splits)save(f,target/f.filename());
 if(!extras.empty())fs::create_directories(target/path8(g.package));
 for(auto& f:extras)save(f,target/path8(g.package)/f.filename());
+}
+std::string playerName(){return loadGame("_all",L"player");}
+void setPlayerName(const std::string& name){
+std::string s;
+for(char c:name)if(s.size()<20&&(isalnum((unsigned char)c)||c=='_'||c=='-'||c=='.'))s+=c;
+saveGame("_all",L"player",s);
 }
 fs::path cloudRoot(){
 std::error_code ec;
@@ -902,7 +968,7 @@ paid.push_back(g.name+" costs "+price+" on the Meta store, so ApkVR removed it."
 }
 return warn(paid,games);
 }
-std::vector<std::string> addGames(const std::vector<fs::path>& picked,const Tell& tell,std::vector<std::string>& gripes){
+std::vector<std::string> addGames(const std::vector<fs::path>& picked,const Tell& tell,std::vector<std::string>& gripes,const std::string& target){
 if(banned()){gripes.push_back(blocked);return {};}
 static std::mutex oneAtATime;
 std::lock_guard<std::mutex> alone(oneAtATime);
@@ -941,9 +1007,14 @@ extract(zip,list,out,0,"Unzipping "+utf8(p.filename()),tell);
 walk(out);
 }else note(p);
 }catch(const std::exception& e){gripes.push_back(utf8(p.filename())+": "+e.what());}
+std::vector<fs::path> asked=files;
 for(size_t i=0,n=apks.size();i<n;i++){
 fs::path dir=apks[i].parent_path();
 std::error_code ec;
+for(auto sub:{dir/L"Android"/L"obb",dir/L"obb"})for(auto& d:fs::directory_iterator(sub,ec)){
+std::error_code e2;
+if(d.is_directory(e2))for(auto& g:fs::directory_iterator(d.path(),e2))if(g.is_regular_file(e2)&&seen.insert(g.path()).second)files.push_back(g.path());
+}
 for(auto& f:fs::directory_iterator(dir,ec)){
 std::error_code e2;
 std::string name=low(utf8(f.path().filename()));
@@ -952,7 +1023,33 @@ if(f.is_directory(e2)&&name.find('.')!=std::string::npos)for(auto& g:fs::directo
 }
 }
 std::vector<std::string> done;
-if(apks.empty()&&gripes.empty())gripes.push_back("No .apk found in what you dropped.");
+std::vector<fs::path> loose;
+std::map<std::string,std::vector<fs::path>> late;
+{
+std::set<std::string> coming;
+for(auto& a:apks)try{coming.insert(low(readHead(a).package));}catch(const std::exception&){}
+for(auto& p:asked){
+if(!low(utf8(p.filename())).ends_with(".obb"))continue;
+std::string who=obbOwner(p),beside=utf8(p.parent_path().filename());
+if(who.empty()&&libraryCode(beside)>=0)who=beside;
+if(who.empty()&&(coming.count(low(beside))))continue;
+if(who.empty())loose.push_back(p);
+else if(!coming.count(low(who)))late[who].push_back(p);
+}
+}
+if(apks.empty()&&!loose.empty()&&libraryCode(target)>=0){
+auto& to=late[target];
+to.insert(to.end(),loose.begin(),loose.end());
+loose.clear();
+}
+for(auto& [who,list]:late)try{
+long long code=libraryCode(who);
+placeObbs(who,code,list,tell);
+if(code>=0)done.push_back(who);
+else gripes.push_back("The .obb for "+who+" is stored. Now add that game's .apk and it gets used.");
+}catch(const std::exception& e){gripes.push_back(e.what());}
+if(!loose.empty()&&apks.empty())gripes.push_back(utf8(loose[0].filename())+" doesn't say which game it belongs to. Open that game in the library, choose More, then Add .obb file.");
+if(apks.empty()&&gripes.empty()&&done.empty())gripes.push_back("No .apk or .obb found in what you dropped.");
 std::vector<fs::path> mains;
 std::map<std::string,std::vector<fs::path>> splits;
 std::map<fs::path,std::string> ids;
@@ -974,7 +1071,9 @@ paid.push_back(utf8(a.filename())+" costs "+price+" on the Meta store, so ApkVR 
 for(auto& g:library())if(g.package==ids[a]&&!g.offered)removeGame(g);
 continue;
 }
-done.push_back(addGame(a,files,splits[ids[a]],tell));
+if(mains.size()>1&&!loose.empty()){gripes.push_back("Several games and an .obb without a game's name came together. Add that game's .apk and .obb on their own.");loose.clear();}
+done.push_back(addGame(a,loose,files,splits[ids[a]],tell));
+if(loadGame(done.back(),L"obb")=="1"&&!hasObb(done.back()))gripes.push_back(loadGame(done.back(),L"name")+" needs its .obb file too. Drop it on ApkVR, it finds its game by itself.");
 }catch(const std::exception& e){gripes.push_back(utf8(a.filename())+": "+e.what());}
 if(std::string s=warn(paid,games);!s.empty())gripes.push_back(s);
 for(auto& t:unzipped){std::error_code ec;fs::remove_all(t,ec);}
@@ -990,7 +1089,7 @@ in.seekg(from);
 in.read(s.data(),(std::streamsize)s.size());
 return s;
 }
-Outcome play(const Game& g,const std::function<void()>& shown){
+Outcome play(const Game& g,const std::function<void()>& shown,bool headset){
 if(banned())return {true,blocked};
 if(!ready())return {true,"Set up the Android files first."};
 if(std::string price;!allowed(g.package,price)){
@@ -1015,7 +1114,7 @@ screen.replace_extension(L".screen.txt");
 endNote.replace_extension(L".result");
 std::error_code ec;
 fs::remove(endNote,ec);
-Child c=start(L"\""+self().wstring()+L"\" --play "+wide(g.package),home(),screen,false);
+Child c=start(L"\""+self().wstring()+L"\" --play "+wide(g.package)+(headset?L" --headset":L""),home(),screen,false);
 if(!c.running)return {true,"The game could not start. Your antivirus may have blocked it."};
 bool seen=false;
 while(WaitForSingleObject(c.running,seen?INFINITE:200)==WAIT_TIMEOUT)if(!seen&&FindWindowW(L"apkvrGame",nullptr)){seen=true;shown();}

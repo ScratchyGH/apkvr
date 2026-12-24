@@ -10,7 +10,7 @@
 #include <thread>
 static std::mutex door;
 static Headset seen;
-static std::set<std::string> asked;
+static std::set<std::string> asked,wanted;
 static HANDLE bell;
 static std::atomic<bool> tabOpen;
 static std::function<void()> changed;
@@ -29,6 +29,13 @@ return seen;
 }
 void headsetEvent(){if(bell)SetEvent(bell);}
 void headsetOpen(bool open){if(tabOpen.exchange(open)!=open&&open)headsetEvent();}
+void askProgress(const std::string& package){
+{
+std::lock_guard<std::mutex> g(door);
+wanted.insert(package);
+}
+headsetEvent();
+}
 void askGrab(const std::string& package){
 {
 std::lock_guard<std::mutex> g(door);
@@ -212,12 +219,17 @@ if(a==std::string::npos||e==std::string::npos)continue;
 if(auto i=all.find(l.substr(a,e-a));i!=all.end())i->second.vr=true;
 }
 for(auto& [p,g]:all)command+=" "+p;
-if(!command.empty()&&!run(serial,"for p in"+command+"; do echo \"=$p\"; pm path $p | sed 's/^package://' | while read -r f; do stat -c '%s %n' \"$f\"; done; find /sdcard/Android/obb/$p -type f -exec stat -c '%s %n' {} + 2>/dev/null; done",s))return false;
+if(!command.empty()&&!run(serial,"for p in"+command+"; do echo \"=$p\"; pm path $p | sed 's/^package://' | while read -r f; do stat -c '%s %n' \"$f\"; done; find /sdcard/Android/obb/$p -type f -exec stat -c '%s %n' {} + 2>/dev/null; find /sdcard/Android/data/$p -type f ! -path '*/cache/*' -exec stat -c '%s %n' {} + 2>/dev/null; done",s))return false;
 HeadsetGame* g=nullptr;
 for(auto& l:lines(s)){
 if(l[0]=='='){auto i=all.find(l.substr(1));g=i==all.end()?nullptr:&i->second;continue;}
 size_t e=l.find(' ');
 if(!g||e==std::string::npos||l.find_first_not_of("0123456789")!=e)continue;
+if(std::string file=l.substr(e+1),root="/sdcard/Android/data/"+g->package+"/";file.starts_with(root)){
+g->saves.push_back({file,strtoll(l.c_str(),nullptr,10)});
+g->progress+=g->saves.back().second;
+continue;
+}
 g->files.push_back({l.substr(e+1),strtoll(l.c_str(),nullptr,10)});
 g->bytes+=g->files.back().second;
 }
@@ -237,6 +249,54 @@ static std::string leaf(const std::string& path){
 std::string s=path.substr(path.rfind('/')+1);
 for(auto& c:s)if((unsigned char)c<32||strchr("<>:\"\\|?*",c))c='_';
 return s==".."||s=="."?"_":s;
+}
+static fs::path progressPlace(const std::string& package){return home()/L"data"/L"media"/L"0"/L"Android"/L"data"/path8(package);}
+static std::string bringProgress(const std::string& serial,const HeadsetGame& g,const std::function<void(long long)>& moved){
+fs::path stage=home()/L"headset-progress",place=progressPlace(g.package),before=home()/L"save-before";
+std::string root="/sdcard/Android/data/"+g.package+"/",trouble;
+std::error_code ec;
+fs::remove_all(stage,ec);
+auto space=fs::space(home(),ec);
+if(!ec&&space.available<(uint64_t)g.progress+(500u<<20))return "There is not enough free space for its progress.";
+long long done=0;
+for(auto& [from,size]:g.saves){
+fs::path rel;
+std::string rest=from.substr(root.size());
+bool fine=true;
+for(size_t p=0;p<rest.size();){
+size_t e=std::min(rest.find('/',p),rest.size());
+std::string part=rest.substr(p,e-p);
+if(part.empty()||part=="."||part=="..")fine=false;
+rel/=wide(leaf(part));
+p=e+1;
+}
+if(!fine||rel.empty())continue;
+fs::path to=stage/rel;
+fs::create_directories(to.parent_path(),ec);
+trouble=pull(serial,from,to,size,[&](long long n){done+=n;moved(done);return !banned()||done%(64<<20);});
+if(trouble=="A file arrived incomplete.")trouble.clear();
+if(!trouble.empty())break;
+}
+if(!trouble.empty()){fs::remove_all(stage,ec);return trouble;}
+if(!fs::exists(stage,ec))return "";
+if(fs::exists(place,ec)){
+fs::remove_all(before,ec);
+fs::create_directories(before,ec);
+fs::rename(place,before/L"outer",ec);
+if(ec){fs::remove_all(stage,ec);return "Close the game first, then try again.";}
+}
+fs::create_directories(place.parent_path(),ec);
+fs::rename(stage,place,ec);
+return ec?"The games folder is not writable.":"";
+}
+static void fetchProgress(const std::string& serial,HeadsetGame g){
+auto set=[&](auto f){change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package)f(x);});};
+set([](HeadsetGame& x){x.state=Grab::busy;x.done=0;x.note="Copying its progress";});
+ULONGLONG told=0;
+std::string trouble=bringProgress(serial,g,[&](long long n){
+if(GetTickCount64()-told>60){told=GetTickCount64();set([&](HeadsetGame& x){x.done=x.bytes*n/std::max(1LL,g.progress);});}
+});
+set([&](HeadsetGame& x){x.state=Grab::added;x.done=0;x.note=trouble.empty()?"its progress is here now":trouble;});
 }
 static void fetchGame(const std::string& serial,HeadsetGame g){
 auto set=[&](auto f){change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package)f(x);});};
@@ -273,12 +333,19 @@ else{
 keepSplits(g.package,splits);
 if(fresh)putInFolder(g.package,directFolder());
 remember(g.package,g.code);
+std::error_code e2;
+if(g.progress&&!fs::exists(progressPlace(g.package),e2)){
+set([](HeadsetGame& x){x.note="Copying its progress";});
+std::string sad=bringProgress(serial,g,[](long long){});
+if(!sad.empty())g.note=sad;
+else g.note="with its progress";
+}else g.note.clear();
 }
 }
 fs::remove_all(home()/L"headset",ec);
 if(!trouble.empty()){end(Grab::failed,trouble);return;}
 set([&](HeadsetGame& x){x.name=loadGame(g.package,L"name");});
-end(Grab::added,"");
+end(Grab::added,g.note);
 added(g.package);
 }
 static void link(Link l,const std::string& name="",const std::string& trouble=""){
@@ -350,6 +417,15 @@ change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package){x.name=g.nam
 }
 bool itself=setting(L"direct",1);
 HeadsetGame next;
+{
+HeadsetGame want;
+{
+std::lock_guard<std::mutex> g(door);
+for(auto& x:seen.games)if(wanted.count(x.package)&&x.state==Grab::added){want=x;break;}
+wanted.erase(want.package);
+}
+if(!want.package.empty()){fetchProgress(serial,want);headsetEvent();return true;}
+}
 {
 std::lock_guard<std::mutex> g(door);
 for(auto& x:seen.games)if(asked.count(x.package)&&x.state!=Grab::paid&&x.state!=Grab::added){next=x;break;}

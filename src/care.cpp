@@ -81,7 +81,7 @@ if(!known)n+=drop(f.path());
 }
 for(auto& d:fs::directory_iterator(home()/L"data"/L"user"/L"0",ec))for(auto s:{L"cache"})n+=drop(d.path()/s);
 for(auto& d:fs::directory_iterator(home()/L"data"/L"media"/L"0"/L"Android"/L"data",ec))n+=drop(d.path()/L"cache");
-for(auto s:{L"incoming",L"incoming-work",L"incoming-kept",L"android-incoming"})n+=drop(home()/s);
+for(auto s:{L"incoming",L"incoming-work",L"incoming-kept",L"headset-progress",L"android-incoming"})n+=drop(home()/s);
 if(ready())for(auto s:{L"android.zip",L"system.img",L"adb.zip"})n+=drop(home()/s);
 for(auto& f:fs::directory_iterator(home()/L"obb",ec))if(!mine.count(utf8(f.path().filename())))n+=drop(f.path());
 for(auto& f:fs::directory_iterator(home()/L"samples",ec))if(f.path().extension()==L".apk")n+=drop(f.path());
@@ -247,7 +247,7 @@ MEMORYSTATUSEX m{};
 m.dwLength=sizeof(m);
 GlobalMemoryStatusEx(&m);
 std::string nt="SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
-std::string s="ApkVR "+ownVersion()+"\nGame: "+g.name+" ("+g.package+") "+g.version+" "+g.engine+(g.old?" 32-bit":"")+"\nMovement: "+g.move+", found "+(g.found.empty()?"none":g.found)+" "+g.reason+"\nResult: "+loadGame(g.package,L"state")+" "+readLog(home()/L"logs"/path8(g.package+".result"))+"\nGraphics level: "+loadGame(g.package,L"level")+" "+loadGame(g.package,L"graphics")+"\nGraphics card: "+loadGame(g.package,L"gpu")+"\nProcessor: "+registry(HKEY_LOCAL_MACHINE,"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0","ProcessorNameString")+"\nMemory: "+std::to_string((m.ullTotalPhys+(1ull<<29))>>30)+" GB\nWindows: "+registry(HKEY_LOCAL_MACHINE,nt.c_str(),"DisplayVersion")+" build "+registry(HKEY_LOCAL_MACHINE,nt.c_str(),"CurrentBuild")+"\n";
+std::string s="ApkVR "+ownVersion()+"\nGame: "+g.name+" ("+g.package+") "+g.version+" "+g.engine+(g.old?" 32-bit":"")+"\nMovement: "+g.move+", found "+(g.found.empty()?"none":g.found)+" "+g.reason+"\nResult: "+loadGame(g.package,L"state")+" "+readLog(home()/L"logs"/path8(g.package+".result"))+"\nPlayed on: "+(loadGame(g.package,L"view")=="headset"?"VR headset":"monitor")+"\nGraphics level: "+loadGame(g.package,L"level")+" "+loadGame(g.package,L"graphics")+"\nGraphics card: "+loadGame(g.package,L"gpu")+"\nProcessor: "+registry(HKEY_LOCAL_MACHINE,"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0","ProcessorNameString")+"\nMemory: "+std::to_string((m.ullTotalPhys+(1ull<<29))>>30)+" GB\nWindows: "+registry(HKEY_LOCAL_MACHINE,nt.c_str(),"DisplayVersion")+" build "+registry(HKEY_LOCAL_MACHINE,nt.c_str(),"CurrentBuild")+"\n";
 for(auto kind:{".log",".screen.txt",".previous.log"}){
 std::string log=readLog(home()/L"logs"/path8(g.package+kind));
 if(log.empty())continue;

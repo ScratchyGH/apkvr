@@ -445,6 +445,11 @@ if(tag=="foreground")for(auto& t:list)if(t.type==1)front=t.number;
 pick(front);
 }
 }
+if(auto* e=zip.find("assets/bin/Data/settings.xml")){
+std::string x=lower(zip.text(*e,4u<<20));
+size_t p=x.find("useobb");
+a.obb=p!=std::string::npos&&x.substr(p,40).find(">true")!=std::string::npos;
+}
 bool arm64=false,arm32=false,native=false;
 uint64_t largest=0;
 std::string names;
@@ -487,5 +492,6 @@ if(ape){a.move=Move::arms;a.reason="name";}
 else a.move=a.engine!="Unity"?Move::sticks:readable?Move::room:Move::mixed;
 }
 if(a.label.empty())a.label=a.package;
+for(auto& [k,v]:a.properties)if(k.ends_with("bHasOBBFiles"))a.obb|=v.find("true")!=std::string::npos;
 return a;
 }

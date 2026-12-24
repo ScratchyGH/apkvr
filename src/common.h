@@ -43,4 +43,4 @@ void bindPad(int action,int pressed);
 int pressedPad();
 Input sampleInput();
 void rumble(int hand,float strength,int64_t duration);
-int playGame(const std::string& package);
+int playGame(const std::string& package,bool headset);

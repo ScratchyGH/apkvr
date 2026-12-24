@@ -1578,7 +1578,7 @@ index 0000000..7fc1106
 +namespace refract::runtime {void apply_quality(){}}
 +#endif
 diff --git a/android-runtime/session.cpp b/android-runtime/session.cpp
-index e06eb7c..af3ccc4 100644
+index e06eb7c..ad7bceb 100644
 --- a/android-runtime/session.cpp
 +++ b/android-runtime/session.cpp
 @@ -9,6 +9,9 @@
@@ -1599,7 +1599,41 @@ index e06eb7c..af3ccc4 100644
  };
  std::deque<ActionRecord> g_actionHandles;
  std::unordered_map<XrAction, uint32_t> g_actionIndex;  // Handle -> index in g_actionHandles.
-@@ -652,7 +656,7 @@ void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCrea
+@@ -176,6 +180,33 @@ void view_half_angles(float& horizontal, float& vertical)
+     horizontal = configured;
+     vertical = std::atan(std::tan(horizontal) * static_cast<float>(g_renderHeight) / static_cast<float>(g_renderWidth));
+ }
++struct EyeSetup { XrFovf fov; float x; };
++EyeSetup eye_setup(uint32_t eye)
++{
++    static const std::array<int, 9> lens = [] {
++        std::array<int, 9> v{};
++#if defined(__ANDROID__)
++        char text[PROP_VALUE_MAX]{};
++        if (__system_property_get("debug.refract.apkvr_eyes", text) <= 0 ||
++            std::sscanf(text, "%d,%d,%d,%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) != 9 ||
++            v[0] >= v[1] || v[4] >= v[5] || v[2] <= v[3] || v[6] <= v[7]) v = {};
++#endif
++        return v;
++    }();
++    EyeSetup out{};
++    if (lens[8]) {
++        const int* f = &lens[eye * 4];
++        out.fov = {f[0] / 1000.0f, f[1] / 1000.0f, f[2] / 1000.0f, f[3] / 1000.0f};
++        out.x = lens[8] / 100000.0f;
++    } else {
++        float halfWidth = 0.0f, halfHeight = 0.0f;
++        view_half_angles(halfWidth, halfHeight);
++        out.fov = {-halfWidth, halfWidth, halfHeight, -halfHeight};
++        out.x = kEyeHalfIpdMeters;
++    }
++    if (eye == 0) out.x = -out.x;
++    return out;
++}
+ bool g_renderExtentQueried = false;
+ void query_render_extent() {
+     if (g_renderExtentQueried) return;
+@@ -652,7 +683,7 @@ void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCrea
                          vendor ? reinterpret_cast<const char*>(vendor) : "unknown",
                          renderer ? reinterpret_cast<const char*>(renderer) : "unknown");
      GLenum internalFormat = static_cast<GLenum>(createInfo.format);
@@ -1608,7 +1642,7 @@ index e06eb7c..af3ccc4 100644
          internalFormat = GL_RGBA8;
      }
  
-@@ -1239,6 +1243,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+@@ -1239,6 +1270,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
      static GLuint transportTexture = 0;
      static uint32_t transportTextureWidth = 0;
      static uint32_t transportTextureHeight = 0;
@@ -1616,7 +1650,7 @@ index e06eb7c..af3ccc4 100644
      static std::vector<uint8_t> payload;
  
      GLint previousTexture = 0;
-@@ -1251,7 +1256,9 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+@@ -1251,7 +1283,9 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
      }
      if (transportTexture == 0 ||
          transportTextureWidth != transportWidth ||
@@ -1626,7 +1660,7 @@ index e06eb7c..af3ccc4 100644
          if (transportTexture != 0) {
              glDeleteTextures(1, &transportTexture);
              transportTexture = 0;
-@@ -1265,7 +1272,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+@@ -1265,7 +1299,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
          glTexImage2D(
              GL_TEXTURE_2D,
              0,
@@ -1635,7 +1669,26 @@ index e06eb7c..af3ccc4 100644
              static_cast<GLsizei>(transportWidth),
              static_cast<GLsizei>(transportHeight),
              0,
-@@ -1791,10 +1798,11 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart
+@@ -1635,15 +1669,14 @@ bool submit_composite_frame(const XrFrameEndInfo& info, XrResult& result)
+     } else {
+         // Panels only (menus, loading screens): place them with the views the app was given.
+         const XrPosef head = protocol_pose_to_xr(g_lastViewPoseFrame.hmd);
+-        float halfWidth = 0, halfHeight = 0;
+-        view_half_angles(halfWidth, halfHeight);
+         for (uint32_t eye = 0; eye < 2; ++eye) {
++            const auto setup = eye_setup(eye);
+             XrPosef offset = identity_pose();
+-            offset.position.x = eye == 0 ? -kEyeHalfIpdMeters : kEyeHalfIpdMeters;
++            offset.position.x = setup.x;
+             const auto pose = multiply_pose(head, offset);
+             projection.views[eye] = {{pose.position.x, pose.position.y, pose.position.z,
+                 pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w},
+-                -halfWidth, halfWidth, halfHeight, -halfHeight};
++                setup.fov.angleLeft, setup.fov.angleRight, setup.fov.angleUp, setup.fov.angleDown};
+         }
+     }
+     if (!proto::valid_projection(projection)) return false;
+@@ -1791,10 +1824,11 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart
          uint32_t supportedCount = 0;
          for (uint32_t i = 0; i < info.layerCount; ++i) {
              const auto* layer = static_cast<const XrCompositionLayerBaseHeader*>(info.layers[i]);
@@ -1649,7 +1702,7 @@ index e06eb7c..af3ccc4 100644
  #if defined(__ANDROID__)
              static bool reportedEquirectFallback = false;
              if (!reportedEquirectFallback) {
-@@ -2148,6 +2156,11 @@ XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties_impl(
+@@ -2148,6 +2182,11 @@ XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties_impl(
          "XR_FB_foveation",
          "XR_FB_foveation_configuration",
          "XR_FB_swapchain_update_state",
@@ -1661,7 +1714,7 @@ index e06eb7c..af3ccc4 100644
          "XR_FB_composition_layer_image_layout",  // Honored for quad layers by the composite path.
  #endif
      };
-@@ -2240,7 +2253,7 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
+@@ -2240,7 +2279,7 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
  
      properties->systemId = kSystemId;
      properties->vendorId = 0;
@@ -1670,7 +1723,7 @@ index e06eb7c..af3ccc4 100644
      properties->systemName[XR_MAX_SYSTEM_NAME_SIZE - 1] = '\0';
      properties->graphicsProperties.maxSwapchainImageHeight = 16384;
      properties->graphicsProperties.maxSwapchainImageWidth = 16384;
-@@ -2253,10 +2266,34 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
+@@ -2253,10 +2292,34 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
              // Capability is independent of whether the first asynchronous host
              // packet has arrived or controllers are currently awake.
              reinterpret_cast<XrSystemHandTrackingPropertiesEXT*>(next)->supportsHandTracking = 1;
@@ -1705,7 +1758,7 @@ index e06eb7c..af3ccc4 100644
  XrResult XRAPI_CALL xrGetOpenGLESGraphicsRequirementsKHR_impl(
      XrInstance instance,
      XrSystemId systemId,
-@@ -2440,6 +2477,7 @@ XrResult XRAPI_CALL xrBeginSession_impl(XrSession session, const XrSessionBeginI
+@@ -2440,6 +2503,7 @@ XrResult XRAPI_CALL xrBeginSession_impl(XrSession session, const XrSessionBeginI
      queue_session_state(XR_SESSION_STATE_SYNCHRONIZED);
      queue_session_state(XR_SESSION_STATE_VISIBLE);
      queue_session_state(XR_SESSION_STATE_FOCUSED);
@@ -1713,7 +1766,7 @@ index e06eb7c..af3ccc4 100644
      return XR_SUCCESS;
  }
  
-@@ -2465,6 +2503,7 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
+@@ -2465,6 +2529,7 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
  {
      log_call("xrPollEvent");
      refract::runtime::apply_unity_quality();
@@ -1721,7 +1774,7 @@ index e06eb7c..af3ccc4 100644
      if (!is_valid_instance(instance)) {
          return XR_ERROR_HANDLE_INVALID;
      }
-@@ -2472,6 +2511,14 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
+@@ -2472,6 +2537,14 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
          return XR_ERROR_VALIDATION_FAILURE;
      }
      if (g_pendingSessionEvents.empty()) {
@@ -1736,7 +1789,7 @@ index e06eb7c..af3ccc4 100644
          if (g_pendingInteractionProfileEvent) {
              g_pendingInteractionProfileEvent = false;
              auto* changed = reinterpret_cast<XrEventDataInteractionProfileChanged*>(eventData);
-@@ -2590,8 +2637,10 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
+@@ -2590,8 +2663,10 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
  
      const int64_t kFormats[] = {
  #if defined(__ANDROID__)
@@ -1749,7 +1802,7 @@ index e06eb7c..af3ccc4 100644
  #else
          0x8058, // GL_RGBA8
          0x8C43, // GL_SRGB8_ALPHA8
-@@ -2599,6 +2648,9 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
+@@ -2599,6 +2674,9 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
      };
  
      *formatCountOutput = static_cast<uint32_t>(sizeof(kFormats) / sizeof(kFormats[0]));
@@ -1759,7 +1812,7 @@ index e06eb7c..af3ccc4 100644
      if (formatCapacityInput > 0 && formats != nullptr) {
          const uint32_t count = formatCapacityInput < *formatCountOutput ? formatCapacityInput : *formatCountOutput;
          for (uint32_t i = 0; i < count; ++i) {
-@@ -2905,7 +2957,7 @@ XrResult XRAPI_CALL xrCreateReferenceSpace_impl(
+@@ -2905,7 +2983,7 @@ XrResult XRAPI_CALL xrCreateReferenceSpace_impl(
          createInfo->referenceSpaceType, createInfo->poseInReferenceSpace.position.x,
          createInfo->poseInReferenceSpace.position.y, createInfo->poseInReferenceSpace.position.z);
  #endif
@@ -1768,7 +1821,7 @@ index e06eb7c..af3ccc4 100644
          return XR_ERROR_OUT_OF_MEMORY;
      }
      return XR_SUCCESS;
-@@ -2947,6 +2999,7 @@ XrResult XRAPI_CALL xrCreateAction_impl(
+@@ -2947,6 +3025,7 @@ XrResult XRAPI_CALL xrCreateAction_impl(
      }
      g_actionHandles.push_back({0xAABBCCDD00000100ULL + g_actionCount});
      g_actionHandles.back().type = createInfo->actionType;
@@ -1776,7 +1829,7 @@ index e06eb7c..af3ccc4 100644
      g_actionIndex[fake_action(g_actionCount)] = g_actionCount;
      *action = fake_action(g_actionCount++);
      return XR_SUCCESS;
-@@ -3030,8 +3083,8 @@ XrResult XRAPI_CALL xrSuggestInteractionProfileBindings_impl(
+@@ -3030,8 +3109,8 @@ XrResult XRAPI_CALL xrSuggestInteractionProfileBindings_impl(
              const auto& binding = suggestedBindings->suggestedBindings[i];
              if (!is_valid_action(binding.action)) return XR_ERROR_HANDLE_INVALID;
  #if defined(__ANDROID__)
@@ -1787,7 +1840,7 @@ index e06eb7c..af3ccc4 100644
  #endif
              auto& paths = reinterpret_cast<ActionRecord*>(binding.action)->bindings;
              if (std::find(paths.begin(), paths.end(), binding.binding) == paths.end()) paths.push_back(binding.binding);
-@@ -3074,7 +3127,7 @@ XrResult XRAPI_CALL xrCreateActionSpace_impl(
+@@ -3074,7 +3153,7 @@ XrResult XRAPI_CALL xrCreateActionSpace_impl(
          createInfo->poseInActionSpace.orientation.x, createInfo->poseInActionSpace.orientation.y,
          createInfo->poseInActionSpace.orientation.z, createInfo->poseInActionSpace.orientation.w);
  #endif
@@ -1796,7 +1849,7 @@ index e06eb7c..af3ccc4 100644
          return XR_ERROR_OUT_OF_MEMORY;
      }
      return XR_SUCCESS;
-@@ -3170,6 +3223,7 @@ XrResult XRAPI_CALL xrSyncActions_impl(XrSession session, const XrActionsSyncInf
+@@ -3170,6 +3249,7 @@ XrResult XRAPI_CALL xrSyncActions_impl(XrSession session, const XrActionsSyncInf
  {
      log_call("xrSyncActions");
      refract::runtime::apply_unity_quality();
@@ -1804,7 +1857,26 @@ index e06eb7c..af3ccc4 100644
      if (!is_valid_session(session)) {
          return XR_ERROR_HANDLE_INVALID;
      }
-@@ -3771,7 +3825,7 @@ XrResult XRAPI_CALL xrGetSwapchainStateFB_impl(XrSwapchain swapchain, XrSwapchai
+@@ -3549,15 +3629,11 @@ XrResult XRAPI_CALL xrLocateViews_impl(
+         }
+ 
+         XrPosef eyeOffset = identity_pose();
+-        eyeOffset.position.x = i == 0 ? -kEyeHalfIpdMeters : kEyeHalfIpdMeters;
++        const auto setup = eye_setup(i);
++        eyeOffset.position.x = setup.x;
+         const XrPosef eyeWorld = multiply_pose(hmdWorld, eyeOffset);
+         views[i].pose = multiply_pose(inverse_pose(baseWorld), eyeWorld);
+-        float halfWidth = 0.0f, halfHeight = 0.0f;
+-        view_half_angles(halfWidth, halfHeight);
+-        views[i].fov.angleLeft = -halfWidth;
+-        views[i].fov.angleRight = halfWidth;
+-        views[i].fov.angleUp = halfHeight;
+-        views[i].fov.angleDown = -halfHeight;
++        views[i].fov = setup.fov;
+     }
+     return XR_SUCCESS;
+ }
+@@ -3771,7 +3847,7 @@ XrResult XRAPI_CALL xrGetSwapchainStateFB_impl(XrSwapchain swapchain, XrSwapchai
      if (state->type == XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB) {
          auto* foveation = reinterpret_cast<XrSwapchainStateFoveationFB*>(state);
          foveation->flags = 0;
@@ -1813,7 +1885,7 @@ index e06eb7c..af3ccc4 100644
      }
      // Other state types (sampler) are returned as the caller initialized them.
      return XR_SUCCESS;
-@@ -3800,6 +3854,14 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
+@@ -3800,6 +3876,14 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
          *function = cast_function(xrEnumerateDisplayRefreshRatesFB_impl);
          return XR_SUCCESS;
      }
@@ -1828,7 +1900,7 @@ index e06eb7c..af3ccc4 100644
      if (requested == "xrGetDisplayRefreshRateFB") {
          *function = cast_function(xrGetDisplayRefreshRateFB_impl);
          return XR_SUCCESS;
-@@ -3863,6 +3925,10 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
+@@ -3863,6 +3947,10 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
          *function = cast_function(xrGetSystem_impl);
      } else if (requested == "xrGetSystemProperties") {
          *function = cast_function(xrGetSystemProperties_impl);

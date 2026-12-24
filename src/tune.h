@@ -31,8 +31,8 @@ int level=0,refresh=90;
 double clock=0,windowStart=-1,settle=8;
 int frames=0,slow=0,flat=0,flatFrom=0;
 double before=0;
-bool done=false,limited=false,leap=false;
-double goal()const{return std::min(45.0,refresh*0.6);}
+bool done=false,limited=false,leap=false,strict=false;
+double goal()const{return strict?refresh*0.75:std::min(45.0,refresh*0.6);}
 void restart(int n){
 level=n;
 windowStart=-1;

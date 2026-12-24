@@ -7,7 +7,8 @@ enum class Grab{waiting,busy,added,removed,flat,paid,unpriced,full,failed};
 struct HeadsetGame{
 std::string package,name,note;
 std::vector<std::pair<std::string,long long>> files;
-long long bytes=0,done=0,code=0;
+std::vector<std::pair<std::string,long long>> saves;
+long long bytes=0,done=0,code=0,progress=0;
 bool vr=true,asked=false,update=false;
 Grab state=Grab::waiting;
 };
@@ -20,4 +21,5 @@ void watchHeadset(std::function<void()> changed,std::function<void(const std::st
 void headsetEvent();
 void headsetOpen(bool open);
 void askGrab(const std::string& package);
+void askProgress(const std::string& package);
 Headset headset();

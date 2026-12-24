@@ -4,13 +4,19 @@ cd "$(dirname "$0")"
 : "${IMGUI:?path to Dear ImGui}" "${VULKAN:?path to Vulkan-Headers}"
 CXX="x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -static -s -ffile-prefix-map=$IMGUI=imgui"
 mkdir -p build
+if [ -z "$OPENXR" ]; then
+OPENXR=$PWD/build/openxr
+[ -d "$OPENXR" ] || git clone -q --depth 1 -b release-1.1.65 https://github.com/KhronosGroup/OpenXR-SDK "$OPENXR"
+fi
 x86_64-w64-mingw32-windres -I src src/apkvr.rc build/apkvr.o
 $CXX -DD3DCompile=readyShader -I"$IMGUI" -I"$IMGUI/backends" -c "$IMGUI"/backends/imgui_impl_dx11.cpp -o build/dx11.o
-FLAGS="-municode -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -I$IMGUI -I$IMGUI/backends -I$VULKAN/include"
+FLAGS="-municode -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -I$IMGUI -I$IMGUI/backends -I$VULKAN/include -I$OPENXR/include"
+XR="x86_64-w64-mingw32-g++-posix -std=c++17 -O2 -s -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DXR_OS_WINDOWS -DXR_USE_PLATFORM_WIN32 -DXR_USE_GRAPHICS_API_D3D11 -DJSON_USE_EXCEPTION=0 -I$OPENXR/include -I$OPENXR/src -I$OPENXR/src/common -I$OPENXR/src/loader -I$OPENXR/src/external/jsoncpp/include -ffile-prefix-map=$OPENXR=openxr"
 rm -rf build/o
-mkdir -p build/o
+mkdir -p build/o build/xr
+ls "$OPENXR"/src/loader/*.cpp "$OPENXR"/src/common/*.cpp "$OPENXR"/src/xr_generated_dispatch_table_core.c "$OPENXR"/src/external/jsoncpp/src/lib_json/*.cpp | grep -v android_utilities | while read -r f; do [ -f "build/xr/$(basename "$f").o" ] || echo "$f"; done | xargs -r -P "$(nproc)" -I{} sh -c "$XR -c {} -o build/xr/\$(basename {}).o"
 ls src/*.cpp "$IMGUI"/imgui.cpp "$IMGUI"/imgui_draw.cpp "$IMGUI"/imgui_tables.cpp "$IMGUI"/imgui_widgets.cpp "$IMGUI"/backends/imgui_impl_win32.cpp | grep -v src/audio.cpp | xargs -P "$(nproc)" -I{} sh -c "$CXX $FLAGS -c {} -o build/o/\$(basename {} .cpp).o"
-$CXX -municode -mwindows build/o/*.o build/dx11.o build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz -lcfgmgr32 -lpsapi -lwindowscodecs
+$CXX -municode -mwindows build/o/*.o build/xr/*.o build/dx11.o build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz -lcfgmgr32 -lpsapi -lwindowscodecs
 : "${REFRACT:?path to an unpacked Refract 1.0.2 win64 release}" "${PARTS:?folder with refract-android.jar, prepare.jar, driver.jar, libopenxr_runtime.so, libvrapiimpl.so, libvulkan.so, gl and samples}"
 rm -rf build/pack
 P=build/pack/core
