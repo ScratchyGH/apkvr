@@ -23,7 +23,7 @@ struct ApkInfo{
 std::string package,version,label,icon,engine,reason;
 int64_t code=0;
 Move move=Move::sticks;
-bool detected=false,arm=false,old=false,vr=false;
+bool detected=false,arm=false,old=false,vr=false,mic=false;
 int target=32;
 std::map<std::string,std::string> properties;
 };
@@ -34,3 +34,4 @@ struct ApkHead{std::string package,split;};
 ApkHead readHead(const fs::path& file);
 struct Verdict{Move move;std::string reason;bool sure;};
 Verdict classify(const std::string& names);
+Move learnMove(const std::string& log,Move now);

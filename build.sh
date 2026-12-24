@@ -6,7 +6,11 @@ CXX="x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -static -s -ffile-prefix-map=$I
 mkdir -p build
 x86_64-w64-mingw32-windres -I src src/apkvr.rc build/apkvr.o
 $CXX -DD3DCompile=readyShader -I"$IMGUI" -I"$IMGUI/backends" -c "$IMGUI"/backends/imgui_impl_dx11.cpp -o build/dx11.o
-$CXX -municode -mwindows -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -I"$IMGUI" -I"$IMGUI/backends" -I"$VULKAN/include" src/main.cpp src/play.cpp src/screen.cpp src/input.cpp src/hardware.cpp src/glass.cpp src/ready.cpp src/engine.cpp src/store.cpp src/headset.cpp src/android.cpp src/apk.cpp "$IMGUI"/imgui.cpp "$IMGUI"/imgui_draw.cpp "$IMGUI"/imgui_tables.cpp "$IMGUI"/imgui_widgets.cpp build/dx11.o "$IMGUI"/backends/imgui_impl_win32.cpp build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz -lcfgmgr32
+FLAGS="-municode -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -I$IMGUI -I$IMGUI/backends -I$VULKAN/include"
+rm -rf build/o
+mkdir -p build/o
+ls src/*.cpp "$IMGUI"/imgui.cpp "$IMGUI"/imgui_draw.cpp "$IMGUI"/imgui_tables.cpp "$IMGUI"/imgui_widgets.cpp "$IMGUI"/backends/imgui_impl_win32.cpp | grep -v src/audio.cpp | xargs -P "$(nproc)" -I{} sh -c "$CXX $FLAGS -c {} -o build/o/\$(basename {} .cpp).o"
+$CXX -municode -mwindows build/o/*.o build/dx11.o build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz -lcfgmgr32 -lpsapi -lwindowscodecs
 : "${REFRACT:?path to an unpacked Refract 1.0.2 win64 release}" "${PARTS:?folder with refract-android.jar, prepare.jar, driver.jar, libopenxr_runtime.so, libvrapiimpl.so, libvulkan.so, gl and samples}"
 rm -rf build/pack
 P=build/pack/core
@@ -17,8 +21,11 @@ O=$((0x565483))
 [ "$(od -An -tx1 -j $O -N 8 $E | tr -d ' \n')" = 00f2052a01000000 ] || { echo "error: this is not the refract_native.exe from Refract 1.0.2"; exit 1; }
 printf '\000\341\365\005\000\000\000\000' | dd of=$E bs=1 seek=$O conv=notrunc 2>/dev/null
 cp "$PARTS/refract-android.jar" $P/build-native/java/
+cp "$PARTS/apkvr_audio.dll" $P/build-native/
 cp "$PARTS/libvulkan.so" "$PARTS"/gl/*.so $P/build-native/guest/lib64/
-cp -r "$REFRACT/build-windows-gpu-layer" "$REFRACT/jdk" $P/
+cp -r "$REFRACT/build-windows-gpu-layer" $P/
+cp -r "$REFRACT/jdk" $P/jdk
+rm -f $P/jdk/lib/ct.sym $P/jdk/lib/jvm.lib $P/jdk/lib/jrt-fs.jar
 rm -f $P/jdk/bin/javac.exe $P/jdk/bin/keytool.exe $P/jdk/bin/k*.exe $P/jdk/bin/serialver.exe
 cp "$REFRACT"/tools/dex2jar/lib/*.jar "$REFRACT/native/java/tools/lib/asm-9.8.jar" "$PARTS/prepare.jar" "$PARTS/driver.jar" $P/convert/
 cp "$PARTS/libopenxr_runtime.so" "$PARTS/libvrapiimpl.so" "$REFRACT/build-android-runtime-windows-arm64-v8a/systemdriver/package/lib/arm64-v8a/librefract_driver.so" "$REFRACT/build-platform-sdk/package/lib/arm64-v8a/librefract_ovrplatform.so" $P/runtime/

@@ -50,10 +50,40 @@ apkvr reads the game's code names to find out how it moves, then drives the virt
 | Teleport | Aims at the floor and pulses the stick |
 | Arm swinging | Pumps both arms with the grips held |
 | Room-scale | Walks the headset itself |
+| Custom mix | Arms, thumbstick and jump together, for games with their own style |
+
+The search covers the script names of many movement kits and of a game's own scripts. When nothing is found, apkvr watches which controls the game asks for and picks from that.
 
 Change it in the app or with `M` while playing. `Shift` sprints, `Ctrl` walks slowly. To teleport, hold `W`, look at the spot and let go. `B` keeps walking by itself, `T` turns around.
 
 Left click sends the right arm to where you look and pulls its trigger, right click does the same with the left arm. `E` and `Q` reach out, grab and come back. Settings can turn the reaching off.
+
+**Controls** shows every key and gamepad button. Click one to change it. For one game only, open **More** on that game and choose **Keys for this game**.
+
+## Microphone
+
+Games that ask for the microphone get it. Settings has the device, volume and a noise gate, and can turn it off. `N` mutes it while you play; the window title says so. apkvr records through its own small WASAPI library, `src/audio.cpp`.
+
+## Pictures and clips
+
+`F8` saves a picture to `Pictures\ApkVR`. `F9` starts and stops an MP4 with the PC's sound in `Videos\ApkVR`.
+
+## Your Meta account
+
+The round button next to the tabs opens Meta's website, where you can sign in and get free games onto your headset. DirectLoad then copies them to the PC. Games on the PC don't see that sign-in: Meta gives it to games through the headset's own system only.
+
+## Saves, space and updates
+
+- **More** on a game backs up its save to one file and restores it.
+- **Remove** offers **Delete, keep it in OneDrive**. The game's files move to `ApkVR games` in that folder, OneDrive frees the space after uploading, and **Get back** in the library brings the game back. Without OneDrive you choose the folder of another service, like Google Drive or Dropbox. Nothing goes to a public site.
+- Windows compresses apkvr's copies of games on the disk. Settings can turn that off. Your own files are not touched.
+- **Clean up** in Settings removes old logs, caches and leftovers of deleted games.
+- apkvr asks GitHub for a newer release when it starts. It installs one only when you press **Update**, after checking its SHA-256.
+- Missing or damaged engine files are put back by themselves.
+
+## When a game doesn't run
+
+A game gets a tag after you played it: **Works**, **Has problems** or **Needs a real Quest**. **More**, then **Copy report** copies the log, the game's version and the PC's hardware without your Windows name. Games that let Meta check the headset itself only run on a headset; apkvr doesn't get around that check.
 
 ## OpenGL games
 
@@ -105,7 +135,7 @@ The `.apk` is never changed.
 
 ## Look and speed
 
-Settings, Glass effects switches between full glass and a light version. Auto uses the light one when the graphics card is slow. Every launched game shows a small "Launched With ApkVR" mark in the bottom left corner.
+Settings, Glass effects switches between full glass and a light version. Auto uses the light one when the graphics card is slow. Every launched game shows a small "Launched With ApkVR" mark in the bottom left corner. A speed and memory counter can be turned on in Settings.
 
 `logs/start.txt` holds how long the app took to open, `logs/<game>.screen.txt` how long the game window and the engine took.
 
@@ -132,7 +162,7 @@ Needs mingw-w64 with zlib, a JDK 27, the NDK and:
 - Refract's source at `ddef6e6` with `patches/refract.patch`
 - [dex2jar 2.4.38](https://github.com/ThexXTURBOXx/dex2jar/tree/2.4.38) with `patches/dex2jar.patch`
 
-`parts/` holds the files made from the patched sources: `libopenxr_runtime.so` and `libvrapiimpl.so` (Refract's `android-runtime` for arm64-v8a), `refract-android.jar` (Refract's `native/java` and `java/gl`, then `java/Stubs.java`), `libvulkan.so` (`guest/build.sh`), `gl/` (`guest/gl/build.sh` with the arm64 ANGLE libraries from Google's Android 14 emulator image), `runtime32/` (`libarm32.so`, `proxy`, `libvulkan.so` and `libGLES*.so` from arm32on64-lite, the other system libraries from the arm32on64 0.5.0 release with their debug symbols stripped, and Refract's `android-runtime`, `platform-sdk/native` and driver built for armeabi-v7a), `driver.jar` and `prepare.jar` (`java/Prepare.java`, Refract's `ShimBuilder.java` and the patched dex2jar class).
+`parts/` holds the files made from the patched sources: `libopenxr_runtime.so` and `libvrapiimpl.so` (Refract's `android-runtime` for arm64-v8a), `apkvr_audio.dll` (`src/audio.cpp`), `refract-android.jar` (Refract's `native/java` and `java/gl`, then `java/Stubs.java`), `libvulkan.so` (`guest/build.sh`), `gl/` (`guest/gl/build.sh` with the arm64 ANGLE libraries from Google's Android 14 emulator image), `runtime32/` (`libarm32.so`, `proxy`, `libvulkan.so` and `libGLES*.so` from arm32on64-lite, the other system libraries from the arm32on64 0.5.0 release with their debug symbols stripped, and Refract's `android-runtime`, `platform-sdk/native` and driver built for armeabi-v7a), `driver.jar` and `prepare.jar` (`java/Prepare.java`, Refract's `ShimBuilder.java` and the patched dex2jar class).
 
 `IMGUI=... VULKAN=... REFRACT=... PARTS=parts ./build.sh`
 

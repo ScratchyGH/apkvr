@@ -6,6 +6,7 @@
 struct Game{
 std::string name,package,version,engine,reason,move,found,group;
 bool offered=false,account=false,old=false;
+std::string state,kept;
 fs::path folder,icon;
 int64_t played=0;
 long long bytes=0;
@@ -25,6 +26,13 @@ void forget();
 void saveGame(const std::string& package,const wchar_t* key,const std::string& value);
 std::string loadGame(const std::string& package,const wchar_t* key);
 std::string readLog(const fs::path& file);
+bool download(const wchar_t* host,const std::wstring& path,uint64_t size,const std::string& what,const fs::path& target,const Tell& tell);
+fs::path cloudRoot();
+std::string cloudName(const fs::path& root);
+void keepGame(const Game& g,const fs::path& root,const Tell& tell);
+std::string bringBack(const std::string& package,const Tell& tell);
+void forgetKept(const std::string& package);
+std::string fileHash(const fs::path& file);
 bool elevated();
 bool ready();
 void setup(const Tell& tell);

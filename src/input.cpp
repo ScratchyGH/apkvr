@@ -1,5 +1,7 @@
 #include "common.h"
 #include "motion.h"
+#include "engine.h"
+#include <cstdio>
 #include <xinput.h>
 Controls controls;
 static float yaw,pitch;
@@ -12,7 +14,7 @@ static std::atomic<int64_t> rumbleEnd[2];
 static std::atomic<float> rumblePower[2];
 static Mover mover;
 static Reach clicks[2],grabs[2];
-static bool down(int key){return GetAsyncKeyState(key)&0x8000;}
+static bool down(int key){return GetAsyncKeyState(controls.keys[key&255])&0x8000;}
 typedef DWORD(WINAPI* PadGet)(DWORD,XINPUT_STATE*);
 typedef DWORD(WINAPI* PadSet)(DWORD,XINPUT_VIBRATION*);
 static PadGet padGet;
@@ -43,6 +45,58 @@ return false;
 static float axis(SHORT v){
 float f=v/32767.0f,d=0.18f;
 return std::fabs(f)<d?0:(f-(f>0?d:-d))/(1-d);
+}
+void loadKeys(const std::string& package){
+for(int i=0;i<256;i++)controls.keys[i]=i;
+for(int i=0;i<16;i++)controls.pads[i]=(WORD)(1<<i);
+for(auto& id:{std::string("_all"),package}){
+std::string s=loadGame(id,L"keys");
+for(size_t p=0;p<s.size();){
+size_t e=std::min(s.find(',',p),s.size());
+int a=0,b=0;
+if(sscanf(s.substr(p,e-p).c_str(),"k%d=%d",&a,&b)==2&&a>0&&a<256&&b>=0&&b<256)controls.keys[a]=b;
+else if(sscanf(s.substr(p,e-p).c_str(),"p%d=%d",&a,&b)==2&&a>=0&&a<16&&b>=0&&b<16)controls.pads[a]=(WORD)(1<<b);
+p=e+1;
+}
+}
+}
+int askedKey(int pressed){
+if(controls.keys[pressed&255]==pressed)return pressed;
+for(int i=1;i<256;i++)if(controls.keys[i]==pressed)return i;
+return 0;
+}
+void saveKeys(const std::string& package){
+int keys[256];
+WORD pads[16];
+memcpy(keys,controls.keys,sizeof(keys));
+memcpy(pads,controls.pads,sizeof(pads));
+loadKeys(package=="_all"?"":"_all");
+if(package=="_all"){for(int i=0;i<256;i++)controls.keys[i]=i;for(int i=0;i<16;i++)controls.pads[i]=(WORD)(1<<i);}
+std::string s;
+for(int i=1;i<256;i++)if(keys[i]!=controls.keys[i])s+=(s.empty()?"k":",k")+std::to_string(i)+"="+std::to_string(keys[i]);
+for(int i=0;i<16;i++)if(pads[i]!=controls.pads[i]){
+int b=0;
+while(b<15&&pads[i]!=(1<<b))b++;
+s+=(s.empty()?"p":",p")+std::to_string(i)+"="+std::to_string(b);
+}
+saveGame(package,L"keys",s);
+loadKeys(package);
+}
+void bindKey(int action,int pressed){
+int old=controls.keys[action&255];
+for(int i=1;i<256;i++)if(i!=action&&controls.keys[i]==pressed)controls.keys[i]=old;
+controls.keys[action&255]=pressed;
+}
+void bindPad(int action,int pressed){
+WORD old=controls.pads[action&15],now=(WORD)(1<<pressed);
+for(int i=0;i<16;i++)if(i!=action&&controls.pads[i]==now)controls.pads[i]=old;
+controls.pads[action&15]=now;
+}
+int pressedPad(){
+XINPUT_STATE s{};
+if(!pad(s))return -1;
+for(int i=0;i<16;i++)if(s.Gamepad.wButtons&(1<<i))return i;
+return -1;
 }
 void rumble(int h,float strength,int64_t duration){
 rumblePower[h]=std::clamp(strength,0.0f,1.0f)*controls.vibration;
@@ -108,6 +162,9 @@ auto button=[&](bool on,int hand,uint32_t bit){if(on)in.buttons[hand]|=bit;};
 XINPUT_STATE gamepad{};
 if(focus&&pad(gamepad)){
 auto& g=gamepad.Gamepad;
+WORD raw=g.wButtons;
+g.wButtons=0;
+for(int i=0;i<16;i++)if(raw&controls.pads[i])g.wButtons|=1<<i;
 float x=axis(g.sThumbLX),y=axis(g.sThumbLY);
 if(x||y){move.x=x;move.y=y;}
 dx+=axis(g.sThumbRX)*dt*2.6f*controls.padSpeed;

@@ -36,6 +36,7 @@ Icon screenArt();
 extern int waitForScreen;
 void drawScreen(const std::function<void(float,float)>& hud);
 bool acceptFrame(const FrameHeader& h,const FrameView& view,const std::vector<uint8_t>& frameBytes);
+extern std::string gameName;
 extern HANDLE frameReady;
 extern std::atomic<int> shownFrames;
 extern std::atomic<bool> pictureBroken,sharing;

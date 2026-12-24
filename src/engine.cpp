@@ -1,5 +1,9 @@
 #include "engine.h"
 #include "store.h"
+#include "care.h"
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -21,7 +25,7 @@ template<class T>static T lazy(const wchar_t* dll,const char* name){return (T)(v
 #define BCryptFinishHash lazy<decltype(&BCryptFinishHash)>(L"bcrypt.dll","BCryptFinishHash")
 #define BCryptHashData lazy<decltype(&BCryptHashData)>(L"bcrypt.dll","BCryptHashData")
 #define BCryptOpenAlgorithmProvider lazy<decltype(&BCryptOpenAlgorithmProvider)>(L"bcrypt.dll","BCryptOpenAlgorithmProvider")
-static const char* coreVersion="refract-1.0.2-10";
+static const char* coreVersion="refract-1.0.2-11";
 static const wchar_t* imageUrl=L"/android/repository/sys-img/android/arm64-v8a-34_r04.zip";
 static const char* imageHash="d9f2011131919abe952814e041f16f317242c3fa";
 static const uint64_t imageSize=705115396;
@@ -149,8 +153,56 @@ f.close();
 if(!f)throw std::runtime_error("Disk full or not writable.");
 }
 }
+static void spread(const fs::path& archive,const std::vector<const Entry*>& list,const fs::path& target,size_t cut,const std::string& label,const Tell& tell){
+uint64_t total=1;
+for(auto* e:list)total+=e->size;
+unsigned hands=std::clamp(std::thread::hardware_concurrency(),1u,6u);
+hands=std::min<unsigned>(hands,(unsigned)std::max<size_t>(1,list.size()));
+auto sorted=list;
+std::sort(sorted.begin(),sorted.end(),[](auto* a,auto* b){return a->size>b->size;});
+if(hands<2||total<(4u<<20)){
+Zip zip(archive);
+extract(zip,list,target,cut,label,tell);
+return;
+}
+std::atomic<size_t> next{0};
+std::atomic<uint64_t> done{0};
+std::mutex talk;
+std::exception_ptr trouble;
+std::vector<std::thread> crew;
+for(unsigned i=0;i<hands;i++)crew.emplace_back([&]{
+try{
+Zip zip(archive);
+for(size_t n;(n=next++)<sorted.size();){
+uint64_t base=0;
+extract(zip,{sorted[n]},target,cut,label,[&](const std::string&,float part){
+uint64_t now=(uint64_t)(part*(sorted[n]->size+1));
+if(now>base){done+=now-base;base=now;}
+if(std::unique_lock<std::mutex> g(talk,std::try_to_lock);g)tell(label,(float)((double)done/total));
+});
+}
+}catch(...){
+std::lock_guard<std::mutex> g(talk);
+if(!trouble)trouble=std::current_exception();
+next=sorted.size();
+}
+});
+for(auto& t:crew)t.join();
+if(trouble)std::rethrow_exception(trouble);
+}
+static void mendCore(){
+Zip zip(self());
+std::vector<const Entry*> gone;
+for(auto& e:zip.entries){
+if(e.name.rfind("core/",0)||e.name.back()=='/')continue;
+std::error_code ec;
+if(fs::file_size(core()/path8(e.name.substr(5)),ec)!=e.size||ec)gone.push_back(&e);
+}
+if(gone.empty())return;
+extract(zip,gone,core(),5,"Repairing the engine",[](const std::string&,float){});
+}
 static void unpackCore(const Tell& tell){
-if(coreReady())return;
+if(coreReady()){mendCore();return;}
 std::error_code ec;
 for(auto& old:fs::directory_iterator(home(),ec)){
 std::string n=utf8(old.path().filename());
@@ -160,8 +212,9 @@ Zip zip(self());
 std::vector<const Entry*> list;
 for(auto& e:zip.entries)if(e.name.rfind("core/",0)==0)list.push_back(&e);
 if(list.empty())throw std::runtime_error("apkvr.exe is incomplete. Download it again.");
-extract(zip,list,core(),5,"Unpacking the engine",tell);
+spread(self(),list,core(),5,"Unpacking the engine",tell);
 std::ofstream(core()/L"ready")<<coreVersion;
+std::thread([]{shrinkFolder(core()/L"jdk"/L"lib");}).detach();
 }
 static std::string digest(const fs::path& file,const wchar_t* kind=L"SHA1",int length=20){
 BCRYPT_ALG_HANDLE a=nullptr;
@@ -245,6 +298,9 @@ std::ofstream(android()/L"ready")<<imageHash;
 fs::remove(image,ec);
 fs::remove(zip,ec);
 }
+bool download(const wchar_t* host,const std::wstring& path,uint64_t size,const std::string& what,const fs::path& target,const Tell& tell){return fetchAll(host,path.c_str(),size,what.c_str(),target,tell);}
+std::string fileHash(const fs::path& file){return digest(file,L"SHA256",32);}
+static bool isSample(const std::string& package);
 struct Sample{const char *package,*name,*version,*engine,*move,*reason;long long size;const wchar_t *host,*link;const char *hash,*note;int room;bool old;};
 static const Sample samples[]{
 {"com.Icosa.OpenBrush","Open Brush","2.32.56","Unity","sticks","moveSpeed",308957292,L"github.com",L"/icosa-foundation/open-brush/releases/download/2.32.56/OpenBrush_Quest_2.32.56.apk","0acc94032449e42a088a56222b2c36fbed0e33d2b878fdcb7fd2ed2987b846a6","From the Open Brush project on GitHub. A free painting app, good for checking the picture and the controls.",1200,false},
@@ -389,6 +445,26 @@ if(!fs::exists(g.icon,e2))g.icon.clear();
 g.group=groupOf(g.package);
 g.account=fs::exists(g.folder/L"lib"/L"arm64"/L"libovrplatformloader.so",e2);
 g.old=fs::exists(g.folder/L"lib"/L"arm64"/L"libarm32.so",e2);
+g.state=loadGame(g.package,L"state");
+out.push_back(std::move(g));
+}
+for(auto& f:fs::directory_iterator(home()/L"games",ec)){
+if(f.path().extension()!=L".ini")continue;
+std::string id=utf8(f.path().stem()),kept=loadGame(id,L"kept");
+if(kept.empty()||std::any_of(out.begin(),out.end(),[&](auto& g){return g.package==id;}))continue;
+std::error_code e2;
+Game g;
+g.package=id;
+g.name=loadGame(id,L"name");
+g.version=loadGame(id,L"version");
+g.engine=loadGame(id,L"engine");
+g.move=loadGame(id,L"move");
+g.bytes=strtoll(loadGame(id,L"keptsize").c_str(),nullptr,10);
+g.kept=kept;
+g.offered=true;
+g.group=groupOf(id);
+g.icon=home()/L"games"/path8(id+".img");
+if(!fs::exists(g.icon,e2))g.icon.clear();
 out.push_back(std::move(g));
 }
 for(auto& s:samples){
@@ -483,6 +559,37 @@ f<<proxy<<"\narm32on64 proxy for "<<n;
 if(!f)throw std::runtime_error("The disk is full or not writable.");
 }
 }
+static void writeFacts(const ApkInfo& a,const fs::path& file,const std::string& label,const std::string& apkPath){
+std::ofstream f(file,std::ios::binary);
+f<<"package="<<a.package<<"\nlabel="<<label<<"\nversionCode="<<a.code<<"\nversionName="<<(a.version.empty()?"1.0":a.version)<<"\napk="<<apkPath<<"\n";
+for(auto& [k,v]:a.properties)f<<k<<"="<<v<<"\n";
+f.close();
+if(!f)throw std::runtime_error("The disk is full or not writable.");
+}
+static void refreshFacts(const Game& g)try{
+ApkInfo a=readApk(g.folder/L"base.apk");
+if(!a.properties.count("activity"))return;
+std::string label=g.name,apkPath=utf8(g.folder/L"base.apk");
+for(auto& x:label)if(x=='\n'||x=='\r')x=' ';
+std::replace(apkPath.begin(),apkPath.end(),'\\','/');
+writeFacts(a,g.folder/L"app.properties",label,apkPath);
+saveGame(g.package,L"mic",a.mic?"1":"");
+if(!g.reason.empty()&&g.reason!="name")return;
+bool chosen=g.move!=g.found;
+saveGame(g.package,L"reason",a.reason);
+saveGame(g.package,L"found",moveKey(a.move));
+if(!chosen&&!isSample(g.package))saveGame(g.package,L"move",moveKey(a.move));
+}catch(const std::exception&){}
+static void learnGame(const Game& g){
+std::string found=loadGame(g.package,L"found");
+if(isSample(g.package)||!loadGame(g.package,L"reason").empty()||found.empty())return;
+Move now=moveFrom(found.c_str()),better=learnMove(readLog(logFile(g.package)),now);
+if(better==now)return;
+bool chosen=loadGame(g.package,L"move")!=found;
+saveGame(g.package,L"found",moveKey(better));
+saveGame(g.package,L"reason","controls");
+if(!chosen)saveGame(g.package,L"move",moveKey(better));
+}
 static std::string addGame(const fs::path& apk,const std::vector<fs::path>& files,const std::vector<fs::path>& splits,const Tell& tell){
 tell("Reading "+utf8(apk.filename()),0);
 ApkInfo a=readApk(apk);
@@ -531,7 +638,7 @@ if(!a.old&&e.name.starts_with(abi)&&e.name.ends_with(".so"))native.push_back(&e)
 if(e.name.starts_with("classes")&&e.name.ends_with(".dex"))code.push_back(&e);
 }
 std::sort(code.begin(),code.end(),[](auto* x,auto* y){return atoi(x->name.c_str()+7)<atoi(y->name.c_str()+7);});
-extract(zip,native,libs,abi.size(),"Adding "+a.label,tell);
+spread(apk,native,libs,abi.size(),"Adding "+a.label,tell);
 extract(zip,code,work,0,"Adding "+a.label,tell);
 for(auto* e:code)dex.push_back(work/path8(e->name));
 }
@@ -578,10 +685,7 @@ std::replace(apkPath.begin(),apkPath.end(),'\\','/');
 std::string label=a.label;
 for(auto& x:label)if(x=='\n'||x=='\r')x=' ';
 {
-std::ofstream f(stage/L"app.properties",std::ios::binary);
-f<<"package="<<a.package<<"\nlabel="<<label<<"\nversionCode="<<a.code<<"\nversionName="<<(a.version.empty()?"1.0":a.version)<<"\napk="<<apkPath<<"\n";
-for(auto& [k,v]:a.properties)f<<k<<"="<<v<<"\n";
-if(!f)throw std::runtime_error("The disk is full or not writable.");
+writeFacts(a,stage/L"app.properties",label,apkPath);
 }
 if(!extras.empty()){
 fs::create_directories(store);
@@ -608,6 +712,9 @@ saveGame(a.package,L"engine",a.engine);
 saveGame(a.package,L"reason",a.reason);
 saveGame(a.package,L"found",moveKey(a.move));
 saveGame(a.package,L"core",coreVersion);
+saveGame(a.package,L"mic",a.mic?"1":"");
+saveGame(a.package,L"state","");
+std::thread([folder]{Sleep(4000);shrinkFolder(folder);}).detach();
 if(!chosen)saveGame(a.package,L"move",moveKey(a.move));
 for(auto& s:samples)if(a.package==s.package&&loadGame(a.package,L"played").empty())saveGame(a.package,L"move",s.move);
 return a.package;
@@ -697,6 +804,90 @@ save(g.folder/L"base.apk",target/(target.filename().wstring()+L".apk"));
 for(auto& f:splits)save(f,target/f.filename());
 if(!extras.empty())fs::create_directories(target/path8(g.package));
 for(auto& f:extras)save(f,target/path8(g.package)/f.filename());
+}
+fs::path cloudRoot(){
+std::error_code ec;
+if(fs::path p=path8(loadGame("_all",L"cloud"));!p.empty()&&fs::is_directory(p,ec))return p;
+for(auto name:{L"OneDrive",L"OneDriveConsumer",L"OneDriveCommercial"}){
+wchar_t b[1024];
+DWORD n=GetEnvironmentVariableW(name,b,1024);
+if(n&&n<1024&&fs::is_directory(b,ec))return b;
+}
+return {};
+}
+std::string cloudName(const fs::path& root){
+std::string s=low(utf8(root));
+return s.find("onedrive")!=std::string::npos?"OneDrive":s.find("my drive")!=std::string::npos||s.find("google")!=std::string::npos?"Google Drive":s.find("dropbox")!=std::string::npos?"Dropbox":utf8(root.has_filename()?root.filename():root);
+}
+static uint64_t weight(const fs::path& p){
+std::error_code ec;
+if(!fs::is_directory(p,ec)){auto n=fs::file_size(p,ec);return ec?0:n;}
+uint64_t n=0;
+for(auto& f:fs::recursive_directory_iterator(p,ec)){std::error_code e;if(f.is_regular_file(e))n+=f.file_size(e);}
+return n;
+}
+void keepGame(const Game& g,const fs::path& root,const Tell& tell){
+bool several=severalFiles(g);
+std::wstring name;
+for(wchar_t c:wide(g.name))if(c>=32&&!wcschr(L"<>:\"/\\|?*",c))name+=c;
+while(!name.empty()&&(name.back()==L' '||name.back()==L'.'))name.pop_back();
+name+=(name.empty()?L"":L" ")+wide(g.package);
+fs::path folder=root/L"ApkVR games",to=folder/(several?name:name+L".apk");
+std::error_code ec;
+fs::create_directories(folder,ec);
+auto space=fs::space(folder,ec);
+if(!ec&&space.available<(uint64_t)g.bytes+(200u<<20))throw std::runtime_error("There is not enough free space to copy "+g.name+" into that folder first. Nothing was deleted.");
+fs::remove_all(to,ec);
+saveApk(g,to,[&](const std::string&,float part){tell("Copying "+g.name+" to "+cloudName(root),part);});
+uint64_t whole=fs::file_size(g.folder/L"base.apk");
+for(auto& f:filesIn(g.folder/L"splits"))whole+=fs::file_size(f);
+for(auto& f:filesIn(home()/L"obb"/path8(g.package)))whole+=fs::file_size(f);
+if(weight(to)!=whole){fs::remove_all(to,ec);throw std::runtime_error("The copy of "+g.name+" was not complete, so nothing was deleted.");}
+auto free0=[](const fs::path& f){
+DWORD a=GetFileAttributesW(f.c_str());
+if(a!=INVALID_FILE_ATTRIBUTES)SetFileAttributesW(f.c_str(),(a&~0x80000u)|0x100000u);
+};
+free0(to);
+if(several)for(auto& f:fs::recursive_directory_iterator(to,ec))free0(f.path());
+saveGame(g.package,L"kept",utf8(to));
+saveGame(g.package,L"keptsize",std::to_string(whole));
+saveGame(g.package,L"state","");
+fs::remove_all(g.folder,ec);
+fs::remove_all(home()/L"obb"/path8(g.package),ec);
+forget();
+}
+std::string bringBack(const std::string& package,const Tell& tell){
+fs::path from=path8(loadGame(package,L"kept")),stage=home()/L"incoming-kept";
+std::string name=loadGame(package,L"name");
+std::error_code ec;
+if(from.empty()||!fs::exists(from,ec))throw std::runtime_error("The stored copy of "+name+" is gone. It was at "+utf8(from)+".");
+fs::remove_all(stage,ec);
+std::vector<std::pair<fs::path,fs::path>> list;
+if(fs::is_directory(from,ec)){for(auto& f:fs::recursive_directory_iterator(from))if(f.is_regular_file())list.push_back({f.path(),stage/f.path().lexically_relative(from)});}
+else list.push_back({from,stage/from.filename()});
+CopyState tally{&tell,"Getting "+name+" back",0,0};
+for(auto& [a,b]:list)tally.total+=fs::file_size(a);
+auto space=fs::space(home(),ec);
+if(!ec&&space.available<tally.total*2+(300u<<20)){throw std::runtime_error("There is not enough free space to get "+name+" back.");}
+std::vector<fs::path> files;
+for(auto& [a,b]:list){
+fs::create_directories(b.parent_path());
+if(!CopyFileExW(a.c_str(),b.c_str(),copied,&tally,nullptr,0)){fs::remove_all(stage,ec);throw std::runtime_error("Could not read the stored copy. Is this PC online, and is the cloud app running?");}
+tally.done+=fs::file_size(a);
+files.push_back(b);
+}
+std::vector<std::string> bad;
+auto done=addGames(files,tell,bad);
+fs::remove_all(stage,ec);
+if(done.empty())throw std::runtime_error(bad.empty()?"The game could not be added.":bad[0]);
+saveGame(package,L"kept","");
+return done[0];
+}
+void forgetKept(const std::string& package){
+std::error_code ec;
+fs::remove(gameFile(package),ec);
+fs::remove(home()/L"games"/path8(package+".img"),ec);
+forget();
 }
 std::string checkLibrary(){
 std::vector<std::string> paid;
@@ -815,8 +1006,10 @@ std::error_code e;
 std::string n=utf8(f.path().filename());
 if(n.size()>6)fs::copy_file(f.path(),libs/path8(n.substr(3,n.size()-6)),fs::copy_options::skip_existing,e);
 }
+refreshFacts(g);
 saveGame(g.package,L"core",coreVersion);
 }
+preferFastCard();
 fs::path log=logFile(g.package),screen=log,endNote=log;
 screen.replace_extension(L".screen.txt");
 endNote.replace_extension(L".result");
@@ -830,6 +1023,7 @@ DWORD code=0;
 GetExitCodeProcess(c.running,&code);
 finish(c);
 saveGame(g.package,L"played",std::to_string((long long)time(nullptr)));
+learnGame(g);
 std::string text=readLog(endNote);
 if(text.empty()&&code)text=g.name+" closed unexpectedly. Open log shows the details.";
 return {!text.empty(),text};

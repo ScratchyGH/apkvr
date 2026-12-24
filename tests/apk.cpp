@@ -9,6 +9,11 @@ want("ContinuousMoveProvider TeleportationProvider",Move::sticks);
 want("TeleportationProvider",Move::teleport);
 want("ArmSwinger",Move::swing);
 want("Saber NoteCut",Move::room);
+want("PlayerRig leftHandColliding pushOffForce OVRPlayerController",Move::arms);
+want("MyApeMovement moveSpeed",Move::arms);
+want("JoystickMoveScript TeleportationProvider",Move::sticks);
+want("RunInPlaceDetector moveSpeed",Move::swing);
+want("handTouch leftHandTouching",Move::mixed);
 for(int i=1;i<c;i++)try{
 auto a=readApk(v[i]);
 printf("%s | %s | %s (%lld) | icon %s | engine %s | %s%s %s | arm %d vr %d\n",a.label.c_str(),a.package.c_str(),a.version.c_str(),(long long)a.code,a.icon.c_str(),a.engine.c_str(),moveKey(a.move),a.detected?" detected":"",a.reason.c_str(),a.arm,a.vr);

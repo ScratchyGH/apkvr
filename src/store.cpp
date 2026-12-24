@@ -207,3 +207,9 @@ std::lock_guard<std::mutex> g(guard);
 write(0);
 return true;
 }
+std::string webText(const wchar_t* host,const std::wstring& path){
+std::string s;
+DWORD answer=0;
+return read(host,path,s,answer)&&answer==200?s:"";
+}
+std::string jsonField(const std::string& s,size_t from,size_t to,const char* key){return field(s,from,to,key);}

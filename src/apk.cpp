@@ -238,14 +238,50 @@ static bool image(const std::string& name){
 auto s=lower(name);
 return s.ends_with(".png")||s.ends_with(".jpg")||s.ends_with(".webp");
 }
+struct Hint{const char* word;Move move;int weight;};
+static const Hint hints[]{
+{"GorillaLocomotion",Move::arms,12},{"GorillaTagger",Move::arms,10},{"GorillaPlayer",Move::arms,8},{"unStickDistance",Move::arms,10},{"denormalizedVelocityAverage",Move::arms,12},{"leftHandFollower",Move::arms,8},{"wasLeftHandTouching",Move::arms,10},{"IterativeCollisionSphereCast",Move::arms,12},{"CollisionsSphereCast",Move::arms,10},{"defaultSlideFactor",Move::arms,8},{"minimumRaycastDistance",Move::arms,6},{"maxArmLength",Move::arms,5},{"jumpMultiplier",Move::arms,3},{"maxJumpSpeed",Move::arms,3},{"velocityLimit",Move::arms,2},{"leftHandTouching",Move::arms,6},{"isLeftHandColliding",Move::arms,6},{"wasLeftHandColliding",Move::arms,8},{"leftHandColliding",Move::arms,6},{"HandPushOff",Move::arms,8},{"PushOffGround",Move::arms,8},{"pushOffForce",Move::arms,5},{"HandPropulsion",Move::arms,8},{"ArmLocomotion",Move::arms,9},{"ArmMovement",Move::arms,7},{"HandLocomotion",Move::arms,8},{"HandBasedMovement",Move::arms,8},{"HandWalk",Move::arms,7},{"KnuckleWalk",Move::arms,9},{"MonkeMovement",Move::arms,9},{"MonkeyMovement",Move::arms,9},{"MonkeLocomotion",Move::arms,9},{"ApeLocomotion",Move::arms,9},{"ApeMovement",Move::arms,9},{"handSurfaceVelocity",Move::arms,6},{"SurfaceGrip",Move::arms,3},{"groundPushForce",Move::arms,5},{"PalmPush",Move::arms,7},
+{"ArmSwing",Move::swing,9},{"SwingLocomotion",Move::swing,9},{"HandSwingMovement",Move::swing,9},{"SwingToMove",Move::swing,9},{"SwingToWalk",Move::swing,9},{"WalkInPlace",Move::swing,8},{"RunInPlace",Move::swing,8},{"JogInPlace",Move::swing,8},{"ArmPump",Move::swing,8},{"swingSpeedThreshold",Move::swing,6},
+{"SmoothLocomotion",Move::sticks,8},{"OVRPlayerController",Move::sticks,8},{"DynamicMoveProvider",Move::sticks,8},{"HVRPlayerController",Move::sticks,8},{"AutoHandPlayer",Move::sticks,8},{"HexaBody",Move::sticks,9},{"BNGPlayerController",Move::sticks,8},{"ContinuousMoveProvider",Move::sticks,8},{"ContinuousMovement",Move::sticks,8},{"CharacterControllerDriver",Move::sticks,7},{"SimpleCapsuleWithStickMovement",Move::sticks,8},{"movement_direct",Move::sticks,8},{"JoystickMove",Move::sticks,8},{"JoystickLocomotion",Move::sticks,8},{"ThumbstickMove",Move::sticks,8},{"ThumbstickLocomotion",Move::sticks,8},{"StickMovement",Move::sticks,8},{"StickLocomotion",Move::sticks,8},{"AnalogMove",Move::sticks,6},{"moveInputSource",Move::sticks,5},{"LocomotionController",Move::sticks,4},{"PlayerLocomotion",Move::sticks,4},{"VRMovement",Move::sticks,4},{"PlayerMovement",Move::sticks,4},{"FirstPersonController",Move::sticks,4},{"PlayerMotor",Move::sticks,3},{"sprintSpeed",Move::sticks,3},{"strafeSpeed",Move::sticks,3},{"moveSpeed",Move::sticks,3},{"walkSpeed",Move::sticks,3},{"CharacterController",Move::sticks,3},
+{"TeleportationProvider",Move::teleport,5},{"LocomotionTeleport",Move::teleport,6},{"PlayerTeleport",Move::teleport,5},{"TeleportController",Move::teleport,5},{"function_teleport",Move::teleport,6},{"TeleportArc",Move::teleport,5},{"TeleportBeam",Move::teleport,5},{"TeleportMarker",Move::teleport,4},{"TeleportPoint",Move::teleport,4},{"BlinkLocomotion",Move::teleport,7},{"DashTeleport",Move::teleport,7}};
 Verdict classify(const std::string& names){
-auto has=[&](const char* s){return names.find(s)!=std::string::npos;};
-for(const char* s:{"GorillaLocomotion","GorillaTagger","unStickDistance","denormalizedVelocityAverage","leftHandFollower","wasLeftHandTouching"})if(has(s))return {Move::arms,s,true};
-for(const char* s:{"ArmSwinger","ArmSwingLocomotion","ArmSwingMovement","ArmSwingProvider"})if(has(s))return {Move::swing,s,true};
-for(const char* s:{"SmoothLocomotion","OVRPlayerController","DynamicMoveProvider","HVRPlayerController","AutoHandPlayer","ActionBasedContinuousMoveProvider","ContinuousMoveProvider","ContinuousMovement","CharacterControllerDriver","SimpleCapsuleWithStickMovement","movement_direct"})if(has(s))return {Move::sticks,s,true};
-for(const char* s:{"TeleportationProvider","LocomotionTeleport","PlayerTeleport","TeleportController","function_teleport"})if(has(s))return {Move::teleport,s,true};
-for(const char* s:{"moveSpeed","walkSpeed","CharacterController"})if(has(s))return {Move::sticks,s,true};
+std::string s=lower(names);
+int sum[(int)Move::count]{},best[(int)Move::count]{};
+const char* why[(int)Move::count]{};
+for(auto& h:hints){
+if(s.find(lower(h.word))==std::string::npos)continue;
+int m=(int)h.move;
+sum[m]+=h.weight;
+if(h.weight>best[m]){best[m]=h.weight;why[m]=h.word;}
+}
+auto say=[&](Move m){return Verdict{m,why[(int)m],true};};
+int arms=sum[(int)Move::arms],swing=sum[(int)Move::swing],sticks=sum[(int)Move::sticks],teleport=sum[(int)Move::teleport];
+if(arms>=8&&arms>=swing)return say(Move::arms);
+if(swing>=6)return say(Move::swing);
+if(sticks>=6||(sticks>=3&&teleport<5))return say(Move::sticks);
+if(teleport>=4)return say(Move::teleport);
+if(sticks>=3)return say(Move::sticks);
+if(arms>=5)return {Move::mixed,why[(int)Move::arms],true};
 return {Move::room,"",false};
+}
+Move learnMove(const std::string& log,Move now){
+bool stick=false,walk=false,hop=false,any=false;
+for(size_t p=0;(p=log.find("binding action=",p))!=std::string::npos;){
+size_t e=log.find('\n',p);
+std::string row=lower(log.substr(p+15,(e==std::string::npos?log.size():e)-p-15));
+p+=15;
+any=true;
+if(row.find("/input/thumbstick")==std::string::npos)continue;
+stick=true;
+std::string name=row.substr(0,row.find(' '));
+for(auto w:{"teleport","blink"})hop|=name.find(w)!=std::string::npos;
+for(auto w:{"move","walk","locomot","strafe","run"})walk|=name.find(w)!=std::string::npos;
+}
+if(!any)return now;
+if(!stick&&(now==Move::sticks||now==Move::teleport||now==Move::mixed))return Move::room;
+if(walk&&now!=Move::arms&&now!=Move::swing)return Move::sticks;
+if(hop&&now!=Move::arms&&now!=Move::swing)return Move::teleport;
+return now;
 }
 struct Part{std::string tag;std::vector<Attribute> list;std::vector<Part> inside;};
 static const Attribute* pick(const Part& e,uint32_t id){
@@ -289,13 +325,17 @@ return b;
 static void describe(const Part& root,ApkInfo& a){
 a.target=32;
 const Part* app=nullptr;
+std::string allowed;
 for(auto& e:root.inside){
+if((e.tag=="uses-permission"||e.tag=="uses-permission-sdk-23")&&!named(e).empty())allowed+=(allowed.empty()?"":",")+named(e);
 if(e.tag=="uses-sdk")if(auto* t=pick(e,0x01010270);t&&t->type==16)a.target=(int)t->number;
 if(e.tag=="application")app=&e;
 }
 if(!app)return;
 auto& p=a.properties;
 p["targetSdk"]=std::to_string(a.target);
+if(!allowed.empty())p["permissions"]=allowed;
+a.mic=allowed.find("android.permission.RECORD_AUDIO")!=std::string::npos;
 if(!named(*app).empty())p["application"]=whole(named(*app),a.package);
 if(!style(*app).empty())p["theme"]=style(*app);
 meta(*app,"meta.",p);
@@ -328,6 +368,18 @@ if(!style(*real).empty())p["activity.theme"]=style(*real);
 if(!kinds.empty())p["activity.categories"]=kinds;
 meta(*real,"activity.meta.",p);
 if(real!=launch)meta(*launch,"activity.meta.",p);
+for(auto& e:app->inside){
+if(e.tag=="activity-alias"){
+if(auto* t=pick(e,0x01010202);t&&!named(e).empty())p["alias."+whole(named(e),a.package)]=whole(t->word,a.package);
+continue;
+}
+if(e.tag!="activity"||named(e).empty())continue;
+std::string own="activity@"+whole(named(e),a.package)+".";
+if(auto* m=pick(e,0x0101001d);m&&m->number)p[own+"mode"]=std::to_string(m->number);
+if(&e==real)continue;
+if(!style(e).empty())p[own+"theme"]=style(e);
+meta(e,own+"meta.",p);
+}
 }
 ApkHead readHead(const fs::path& file){
 ApkHead h;
@@ -432,7 +484,7 @@ std::string id=lower(a.package+" "+a.label);
 bool ape=false;
 for(const char* s:{"gorilla","monke","chimp","baboon","gtag"," ape","ape "})ape|=id.find(s)!=std::string::npos;
 if(ape){a.move=Move::arms;a.reason="name";}
-else a.move=readable&&a.engine=="Unity"?Move::room:Move::sticks;
+else a.move=a.engine!="Unity"?Move::sticks:readable?Move::room:Move::mixed;
 }
 if(a.label.empty())a.label=a.package;
 return a;

@@ -31,8 +31,16 @@ bool flip=false,swap=false,crouchToggle=false,sprintToggle=false,clickReach=true
 std::atomic<bool> captured{false};
 std::atomic<long> mouseX{0},mouseY{0},wheel{0};
 std::atomic<int> mode{0};
+int keys[256]{};
+WORD pads[16]{};
 };
 extern Controls controls;
+void loadKeys(const std::string& package);
+int askedKey(int pressed);
+void saveKeys(const std::string& package);
+void bindKey(int action,int pressed);
+void bindPad(int action,int pressed);
+int pressedPad();
 Input sampleInput();
 void rumble(int hand,float strength,int64_t duration);
 int playGame(const std::string& package);

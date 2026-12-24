@@ -4,6 +4,9 @@
 #include "glass.h"
 #include "motion.h"
 #include "screen.h"
+#include "sound.h"
+#include "capture.h"
+#include <psapi.h>
 #include <mmsystem.h>
 #include <algorithm>
 #include <cstdio>
@@ -37,6 +40,14 @@ static_assert(sizeof(WireFrame)==2600&&sizeof(WireRumble)==24);
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
 static HWND window;
 static std::string package,label;
+static bool quiet,counter;
+static std::atomic<uint64_t> used{0};
+static void retitle(){
+std::string s=label;
+if(quiet)s+="  (mic muted)";
+if(recording)s+="  (recording)";
+SetWindowTextW(window,wide(s).c_str());
+}
 static std::atomic<bool> closing{false},resized{false};
 static bool full;
 static int64_t rested;
@@ -252,6 +263,10 @@ case WM_SYSKEYDOWN:if(w==VK_RETURN){fullscreen();return 0;}if(w!=VK_F4)return 0;
 case WM_SYSCOMMAND:if((w&0xfff0)==SC_KEYMENU)return 0;break;
 case WM_KEYDOWN:
 if(l&(1<<30))break;
+w=askedKey((int)w);
+if(w=='N'){quiet=toggleMic();retitle();}
+if(w==VK_F8)wantPicture=true;
+if(w==VK_F9){if(recording)recording=false;else startClip(label);retitle();}
 if(w==VK_ESCAPE)capture(false);
 if(w==VK_F11)fullscreen();
 if(w==VK_F5)stepDown=true;
@@ -367,6 +382,15 @@ say(small,x+ox,y+oy,c,s,mark);
 drawLogo(d,{x+n.x+S(8)+ox,y+(n.y-z*.74f)/2+oy},z,tint(c,mark));
 }
 }
+if(counter&&open>=1){
+static int64_t since=t;
+static int before=shownFrames,rate=0;
+if(t-since>500000000){rate=(int)std::lround((shownFrames-before)*1e9/(t-since));before=shownFrames;since=t;}
+char s[64];
+snprintf(s,64,"%d FPS   %.1f GB",rate,used/1073741824.0);
+say(small,S(16)+S(1),S(14)+S(1),IM_COL32(0,0,0,150),s,.9f);
+say(small,S(16),S(14),white,s,.9f);
+}
 hudMoving|=Motion::moving;
 ImGui::Render();
 }
@@ -406,7 +430,11 @@ std::error_code ec;
 fs::create_directories(saves,ec);
 set(L"REFRACT_JAVA_HOME",(c/L"jdk").wstring());
 set(L"REFRACT_CPU",L"digitalis");
-set(L"REFRACT_JVM_OPTS",L"-XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -XX:+UseSerialGC -XX:TieredStopAtLevel=1");
+int heap=atoi(loadGame(package,L"heap").c_str());
+if(heap<128)heap=hardware.memory>(14ull<<30)?512:hardware.memory>(7ull<<30)?384:256;
+std::wstring java=L"-XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xms16m -Xmx"+std::to_wstring(heap)+L"m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=25 -XX:ReservedCodeCacheSize=64m -Dapkvr.mic="+(setting(L"mic",1)?L"1":L"0");
+if(fs::path own=c/L"build-native"/L"apkvr_audio.dll";fs::exists(own,ec)&&own.wstring().find(L' ')==std::wstring::npos)java+=L" -Dapkvr.audio="+own.wstring();
+set(L"REFRACT_JVM_OPTS",java);
 set(L"REFRACT_GPU_LAYER",compatible?L"0":L"");
 set(L"JAVA_TOOL_OPTIONS",L"");
 set(L"_JAVA_OPTIONS",L"");
@@ -430,6 +458,15 @@ fs::create_directories(saves/L"user"/L"0"/path8(package)/L"code_cache",ec);
 }
 if(fs::exists(obb,ec))command+=L" --mount \"/sdcard/Android/obb/"+wide(package)+L"="+obb.wstring()+L"\"";
 engine=start(command,exe.parent_path(),logFile(package));
+if(engine.running){
+SetPriorityClass(engine.running,ABOVE_NORMAL_PRIORITY_CLASS);
+typedef BOOL(WINAPI* Tune)(HANDLE,int,void*,DWORD);
+if(auto f=(Tune)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"SetProcessInformation")){
+struct{ULONG version,mask,state;}full{1,5,0};
+if(!f(engine.running,4,&full,sizeof(full))){full.mask=1;f(engine.running,4,&full,sizeof(full));}
+}
+watchSound(GetProcessId(engine.running));
+}
 return engine.running;
 }
 static std::string after(const std::string& s,const std::string& mark){
@@ -438,22 +475,33 @@ if(p==std::string::npos)return "";
 p+=mark.size();
 return s.substr(p,std::min(s.find_first_of("\r\n",p)-p,(size_t)200));
 }
-struct Ending{std::string text;bool fixable=false,memory=false;};
+struct Ending{std::string text;bool fixable=false,memory=false;std::string state;};
 static Ending explain(DWORD code,int64_t seconds){
 std::string log=readLog(logFile(package));
 auto has=[&](const char* s){return log.find(s)!=std::string::npos;};
-if(has("entitlement check for ")&&has("not in the owned list")&&seconds<180)return {label+" asks Meta whether you own it, and it isn't listed as a free game on the Meta store, so it closed itself."};
+for(auto s:{"DeviceApplicationIntegrity","PlayIntegrity","play.core.integrity","AppIntegrity"})if(has(s)&&seconds<300)return {label+" asks Meta to confirm that it runs on a real Quest. ApkVR is not one, so the game closed itself. It only runs on a headset.",false,false,"quest"};
+if(has("libpairipcore")||has("com.pairip"))return {label+" has protection that ties it to the device it was installed on, so it only runs on a headset.",false,false,"quest"};
+if(has("entitlement check for ")&&has("not in the owned list")&&seconds<180)return {label+" asks Meta whether you own it, and it isn't listed as a free game on the Meta store, so it closed itself.",false,false,"quest"};
+if(has("java.lang.OutOfMemoryError")&&atoi(loadGame(package,L"heap").c_str())<1024){
+int heap=std::max(256,atoi(loadGame(package,L"heap").c_str()))*2;
+saveGame(package,L"heap",std::to_string(std::min(1024,heap)));
+return {label+" needed more memory than it was given. ApkVR gives it more on the next start.",false,false,"trouble"};
+}
 if(shownFrames&&!code)return {};
 bool memory=has("out of graphics memory")||has("OUT_OF_DEVICE_MEMORY")||has("OUT_OF_HOST_MEMORY")||has("OutOfMemoryError")||has("bad_alloc")||has("Could not allocate memory")||has("DEVICE_LOST");
 if(memory)return {label+" ran out of memory, even with the lowest graphics.",true,true};
 if(!shownFrames&&has("libEGL.so!eglGetDisplay"))return {label+" uses OpenGL and did not show a picture. Update your graphics driver, then try again."};
 if(!shownFrames&&has(".obb")&&!fs::exists(home()/L"obb"/path8(package)))return {label+" is missing its data. Add the .obb file together with the .apk."};
+if(!shownFrames&&(has("UnknownHostException")||has("Unable to resolve host")))return {label+" could not reach its server. Check that this PC is online, then try again.",false,false,"trouble"};
+if(std::string need=after(log,"NoClassDefFoundError: ");!need.empty()||!(need=after(log,"ClassNotFoundException: ")).empty())return {label+" needs a part of Android that ApkVR doesn't have yet ("+need+"). Copy report has what's needed to fix it.",false,false,"trouble"};
+if(!shownFrames&&has("cannot locate symbol"))return {label+" needs a system function that ApkVR doesn't have yet ("+after(log,"cannot locate symbol ")+"). Copy report has what's needed to fix it.",false,false,"trouble"};
+if(!shownFrames&&has("last activity closed"))return {label+" closed itself while starting. Some games do that when they need an update, a sign-in or a real Quest. Copy report shows its last steps.",false,false,"trouble"};
 std::string e=after(log,"Fatal signal ");
 if(e.empty())e=after(log,"FATAL EXCEPTION");
 bool link=e.empty();
 if(e.empty())e=after(log,"UnsatisfiedLinkError: ");
 if(!e.empty())return {label+" crashed: "+e,!link};
-return {label+(shownFrames?" crashed.":" closed before it drew anything.")+" Open log shows the details.",true};
+return {shownFrames?label+" crashed while it was running. Copy report has the details.":label+" stopped while starting, before it drew a picture. Copy report has the details.",true};
 }
 static void remember(){
 saveGame(package,pinned?L"graphics":L"level",std::to_string(level));
@@ -484,6 +532,10 @@ hardware.name="Processor";
 hardware.level=startLevel(hardware);
 }
 });
+loadKeys(id);
+gameName=label;
+counter=setting(L"counter",0);
+openSound(wide(loadGame("_all",L"mic")),setting(L"micvolume",100),setting(L"micgate",0),setting(L"mic",1));
 refresh=std::clamp(setting(L"refresh",90),40,240);
 controls.sensitivity=std::clamp(setting(L"sensitivity",100),10,500)/100.0f;
 controls.reach=std::clamp(setting(L"reach",95),60,140)/100.0f;
@@ -561,6 +613,17 @@ std::thread(serveFrames,frames).detach();
 bool compatible=hardware.software||setting(L"compatible",0)||loadGame(id,L"compatible")=="1";
 if(!startEngine(compatible)){report("The engine could not start. Your antivirus may have blocked it.");return 1;}
 fprintf(stderr,"start: window after %d ms, engine after %d ms\n",shownAt,(int)((nowNs()-opened)/1000000));
+std::thread([]{
+if(memoryFree()<(6ull<<30))return;
+SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
+std::vector<char> b(1<<20);
+std::error_code ec;
+fs::path app=home()/L"apps"/path8(package);
+for(auto& p:{app/L"classes.jar",app/L"base.apk"}){
+std::ifstream f(p,std::ios::binary);
+for(uint64_t n=0;f&&n<(1500ull<<20)&&!closing;n+=b.size())f.read(b.data(),(std::streamsize)b.size());
+}
+}).detach();
 int64_t begin=nowNs(),firstShown=0,lastShown=0,lastCheck=0,gap=0;
 int seen=0,retries=0,proving=-1;
 bool noticed=false,live=loadGame(id,L"engine").rfind("Unity",0)==0,crowded=false;
@@ -618,6 +681,7 @@ if(proving>=0){
 level=proving;
 if(!end.memory)text=original;
 }
+if(!text.empty())saveGame(id,L"state",end.state.empty()?"trouble":end.state);
 if(text.empty()||!end.fixable||pinned||retries>=5||level>=lowest||(proving>=0&&!end.memory))break;
 if(end.memory){
 proving=-1;
@@ -637,6 +701,23 @@ break;
 }
 parkSplash();
 int64_t t=nowNs();
+static int64_t minded;
+if(t-minded>1000000000){
+minded=t;
+static bool was;
+if(was!=recording){was=recording;if(!was)stopClip();retitle();}
+PROCESS_MEMORY_COUNTERS_EX m{};
+if(counter&&GetProcessMemoryInfo(engine.running,(PROCESS_MEMORY_COUNTERS*)&m,sizeof(m)))used=m.PrivateUsage;
+static int64_t trimmed;
+if(firstShown&&(!trimmed||(memoryFree()<(1200ull<<20)&&t-trimmed>60000000000LL))&&t-firstShown>8000000000LL){
+trimmed=t;
+SetProcessWorkingSetSize(GetCurrentProcess(),(SIZE_T)-1,(SIZE_T)-1);
+if(memoryFree()<(1200ull<<20)){
+fprintf(stderr,"memory: %d MB free, moving unused parts of the game out\n",(int)(memoryFree()>>20));
+SetProcessWorkingSetSize(engine.running,(SIZE_T)-1,(SIZE_T)-1);
+}
+}
+}
 if(int n=shownFrames;n!=seen){
 if(!firstShown){
 firstShown=t;
@@ -705,9 +786,12 @@ rested=begun+cost+std::min<int64_t>(cost>20000000?cost*5:0,400000000);
 }
 }
 }
+if(text.empty()&&firstShown&&nowNs()-firstShown>45000000000LL)saveGame(id,L"state","works");
 closing=true;
 ShowWindow(window,SW_HIDE);
 capture(false);
+stopClip();
+closeSound();
 finish(engine);
 report(text);
 closeScreen();

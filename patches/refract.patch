@@ -201,6 +201,40 @@ index 371a625..fd08b8c 100644
      EGLDisplay display_ = EGL_NO_DISPLAY;
      EGLConfig config_ = nullptr;
      EGLContext appContext_ = EGL_NO_CONTEXT, context_ = EGL_NO_CONTEXT;
+diff --git a/android-runtime/headset.h b/android-runtime/headset.h
+new file mode 100644
+index 0000000..97950d0
+--- /dev/null
++++ b/android-runtime/headset.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include "openxr_dispatch/openxr_minimal.h"
++#include <atomic>
++#include <string_view>
++namespace refract::runtime::headset{
++constexpr int kPresence=1000470000,kPresenceSystem=1000470001,kColorSystem=1000108000;
++struct PresenceSystem{int type;void* next;uint32_t supported;};
++struct ColorSystem{int type;void* next;int space;};
++struct PresenceEvent{int type;const void* next;XrSession session;uint32_t worn;};
++inline std::atomic<bool> tell{false};
++inline XrResult XRAPI_CALL level(XrSession,int,int){return XR_SUCCESS;}
++inline XrResult XRAPI_CALL spaces(XrSession,uint32_t room,uint32_t* count,int* out){
++if(!count)return XR_ERROR_VALIDATION_FAILURE;
++static const int all[]{0,1,2,5,6};
++*count=5;
++if(!room)return XR_SUCCESS;
++if(room<5)return XR_ERROR_SIZE_INSUFFICIENT;
++for(int i=0;i<5;i++)out[i]=all[i];
++return XR_SUCCESS;
++}
++inline XrResult XRAPI_CALL space(XrSession,int n){return n>=0&&n<=7?XR_SUCCESS:XR_ERROR_VALIDATION_FAILURE;}
++inline PFN_xrVoidFunction find(std::string_view n){
++if(n=="xrPerfSettingsSetPerformanceLevelEXT")return reinterpret_cast<PFN_xrVoidFunction>(level);
++if(n=="xrEnumerateColorSpacesFB")return reinterpret_cast<PFN_xrVoidFunction>(spaces);
++if(n=="xrSetColorSpaceFB")return reinterpret_cast<PFN_xrVoidFunction>(space);
++return nullptr;
++}
++}
 diff --git a/android-runtime/names.h b/android-runtime/names.h
 new file mode 100644
 index 0000000..198e7e7
@@ -1544,19 +1578,28 @@ index 0000000..7fc1106
 +namespace refract::runtime {void apply_quality(){}}
 +#endif
 diff --git a/android-runtime/session.cpp b/android-runtime/session.cpp
-index e06eb7c..1f31b5b 100644
+index e06eb7c..af3ccc4 100644
 --- a/android-runtime/session.cpp
 +++ b/android-runtime/session.cpp
-@@ -9,6 +9,8 @@
+@@ -9,6 +9,9 @@
  #include "perf_stats.h"
  #include "vulkan_backend.h"
  #include "gles_share.h"
 +#include "names.h"
++#include "headset.h"
 +#include "passthrough.h"
  #include "controller_input.h"
  #include "openxr_dispatch/hand_tracking_types.h"
  #include "openxr_dispatch/foveation_types.h"
-@@ -652,7 +654,7 @@ void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCrea
+@@ -97,6 +100,7 @@ struct ActionRecord {
+     std::vector<ResolvedBinding> resolved;  // Rebuilt when `bindings` changes.
+     size_t resolvedFrom = SIZE_MAX;         // bindings.size() that `resolved` was built from.
+     std::array<ActionSample, 3> samples{}; // Left, right, aggregate.
++    std::string name;
+ };
+ std::deque<ActionRecord> g_actionHandles;
+ std::unordered_map<XrAction, uint32_t> g_actionIndex;  // Handle -> index in g_actionHandles.
+@@ -652,7 +656,7 @@ void create_opengles_swapchain_images(SwapchainRecord& sc, const XrSwapchainCrea
                          vendor ? reinterpret_cast<const char*>(vendor) : "unknown",
                          renderer ? reinterpret_cast<const char*>(renderer) : "unknown");
      GLenum internalFormat = static_cast<GLenum>(createInfo.format);
@@ -1565,7 +1608,7 @@ index e06eb7c..1f31b5b 100644
          internalFormat = GL_RGBA8;
      }
  
-@@ -1239,6 +1241,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+@@ -1239,6 +1243,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
      static GLuint transportTexture = 0;
      static uint32_t transportTextureWidth = 0;
      static uint32_t transportTextureHeight = 0;
@@ -1573,7 +1616,7 @@ index e06eb7c..1f31b5b 100644
      static std::vector<uint8_t> payload;
  
      GLint previousTexture = 0;
-@@ -1251,7 +1254,9 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+@@ -1251,7 +1256,9 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
      }
      if (transportTexture == 0 ||
          transportTextureWidth != transportWidth ||
@@ -1583,7 +1626,7 @@ index e06eb7c..1f31b5b 100644
          if (transportTexture != 0) {
              glDeleteTextures(1, &transportTexture);
              transportTexture = 0;
-@@ -1265,7 +1270,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
+@@ -1265,7 +1272,7 @@ void maybe_send_swapchain_image(const SwapchainRecord& sc,
          glTexImage2D(
              GL_TEXTURE_2D,
              0,
@@ -1592,7 +1635,7 @@ index e06eb7c..1f31b5b 100644
              static_cast<GLsizei>(transportWidth),
              static_cast<GLsizei>(transportHeight),
              0,
-@@ -1791,10 +1796,11 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart
+@@ -1791,10 +1798,11 @@ XrResult submit_projection_frame(const XrFrameEndInfo& info, uint32_t batchPart
          uint32_t supportedCount = 0;
          for (uint32_t i = 0; i < info.layerCount; ++i) {
              const auto* layer = static_cast<const XrCompositionLayerBaseHeader*>(info.layers[i]);
@@ -1606,18 +1649,35 @@ index e06eb7c..1f31b5b 100644
  #if defined(__ANDROID__)
              static bool reportedEquirectFallback = false;
              if (!reportedEquirectFallback) {
-@@ -2148,6 +2154,7 @@ XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties_impl(
+@@ -2148,6 +2156,11 @@ XrResult XRAPI_CALL xrEnumerateInstanceExtensionProperties_impl(
          "XR_FB_foveation",
          "XR_FB_foveation_configuration",
          "XR_FB_swapchain_update_state",
 +        "XR_FB_passthrough",
++        "XR_EXT_user_presence",
++        "XR_EXT_local_floor",
++        "XR_EXT_performance_settings",
++        "XR_FB_color_space",
          "XR_FB_composition_layer_image_layout",  // Honored for quad layers by the composite path.
  #endif
      };
-@@ -2253,10 +2260,30 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
+@@ -2240,7 +2253,7 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
+ 
+     properties->systemId = kSystemId;
+     properties->vendorId = 0;
+-    std::strncpy(properties->systemName, "Refract Fake HMD", XR_MAX_SYSTEM_NAME_SIZE - 1);
++    std::strncpy(properties->systemName, "ApkVR Virtual Headset", XR_MAX_SYSTEM_NAME_SIZE - 1);
+     properties->systemName[XR_MAX_SYSTEM_NAME_SIZE - 1] = '\0';
+     properties->graphicsProperties.maxSwapchainImageHeight = 16384;
+     properties->graphicsProperties.maxSwapchainImageWidth = 16384;
+@@ -2253,10 +2266,34 @@ XrResult XRAPI_CALL xrGetSystemProperties_impl(
              // Capability is independent of whether the first asynchronous host
              // packet has arrived or controllers are currently awake.
              reinterpret_cast<XrSystemHandTrackingPropertiesEXT*>(next)->supportsHandTracking = 1;
++        if (static_cast<int>(next->type) == refract::runtime::headset::kPresenceSystem)
++            reinterpret_cast<refract::runtime::headset::PresenceSystem*>(next)->supported = 1;
++        if (static_cast<int>(next->type) == refract::runtime::headset::kColorSystem)
++            reinterpret_cast<refract::runtime::headset::ColorSystem*>(next)->space = 2;
 +        if (static_cast<int>(next->type) == refract::runtime::passthrough::kSystem)
 +            reinterpret_cast<refract::runtime::passthrough::System*>(next)->supported = 1;
 +        if (static_cast<int>(next->type) == refract::runtime::passthrough::kSystem2)
@@ -1645,7 +1705,15 @@ index e06eb7c..1f31b5b 100644
  XrResult XRAPI_CALL xrGetOpenGLESGraphicsRequirementsKHR_impl(
      XrInstance instance,
      XrSystemId systemId,
-@@ -2465,6 +2492,7 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
+@@ -2440,6 +2477,7 @@ XrResult XRAPI_CALL xrBeginSession_impl(XrSession session, const XrSessionBeginI
+     queue_session_state(XR_SESSION_STATE_SYNCHRONIZED);
+     queue_session_state(XR_SESSION_STATE_VISIBLE);
+     queue_session_state(XR_SESSION_STATE_FOCUSED);
++    refract::runtime::headset::tell = true;
+     return XR_SUCCESS;
+ }
+ 
+@@ -2465,6 +2503,7 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
  {
      log_call("xrPollEvent");
      refract::runtime::apply_unity_quality();
@@ -1653,7 +1721,22 @@ index e06eb7c..1f31b5b 100644
      if (!is_valid_instance(instance)) {
          return XR_ERROR_HANDLE_INVALID;
      }
-@@ -2590,8 +2618,10 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
+@@ -2472,6 +2511,14 @@ XrResult XRAPI_CALL xrPollEvent_impl(XrInstance instance, XrEventDataBuffer* eve
+         return XR_ERROR_VALIDATION_FAILURE;
+     }
+     if (g_pendingSessionEvents.empty()) {
++        if (refract::runtime::headset::tell.exchange(false)) {
++            auto* worn = reinterpret_cast<refract::runtime::headset::PresenceEvent*>(eventData);
++            worn->type = refract::runtime::headset::kPresence;
++            worn->next = nullptr;
++            worn->session = fake_session();
++            worn->worn = 1;
++            return XR_SUCCESS;
++        }
+         if (g_pendingInteractionProfileEvent) {
+             g_pendingInteractionProfileEvent = false;
+             auto* changed = reinterpret_cast<XrEventDataInteractionProfileChanged*>(eventData);
+@@ -2590,8 +2637,10 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
  
      const int64_t kFormats[] = {
  #if defined(__ANDROID__)
@@ -1666,7 +1749,7 @@ index e06eb7c..1f31b5b 100644
  #else
          0x8058, // GL_RGBA8
          0x8C43, // GL_SRGB8_ALPHA8
-@@ -2599,6 +2629,9 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
+@@ -2599,6 +2648,9 @@ XrResult XRAPI_CALL xrEnumerateSwapchainFormats_impl(
      };
  
      *formatCountOutput = static_cast<uint32_t>(sizeof(kFormats) / sizeof(kFormats[0]));
@@ -1676,7 +1759,7 @@ index e06eb7c..1f31b5b 100644
      if (formatCapacityInput > 0 && formats != nullptr) {
          const uint32_t count = formatCapacityInput < *formatCountOutput ? formatCapacityInput : *formatCountOutput;
          for (uint32_t i = 0; i < count; ++i) {
-@@ -2905,7 +2938,7 @@ XrResult XRAPI_CALL xrCreateReferenceSpace_impl(
+@@ -2905,7 +2957,7 @@ XrResult XRAPI_CALL xrCreateReferenceSpace_impl(
          createInfo->referenceSpaceType, createInfo->poseInReferenceSpace.position.x,
          createInfo->poseInReferenceSpace.position.y, createInfo->poseInReferenceSpace.position.z);
  #endif
@@ -1685,7 +1768,26 @@ index e06eb7c..1f31b5b 100644
          return XR_ERROR_OUT_OF_MEMORY;
      }
      return XR_SUCCESS;
-@@ -3074,7 +3107,7 @@ XrResult XRAPI_CALL xrCreateActionSpace_impl(
+@@ -2947,6 +2999,7 @@ XrResult XRAPI_CALL xrCreateAction_impl(
+     }
+     g_actionHandles.push_back({0xAABBCCDD00000100ULL + g_actionCount});
+     g_actionHandles.back().type = createInfo->actionType;
++    g_actionHandles.back().name = createInfo->actionName;
+     g_actionIndex[fake_action(g_actionCount)] = g_actionCount;
+     *action = fake_action(g_actionCount++);
+     return XR_SUCCESS;
+@@ -3030,8 +3083,8 @@ XrResult XRAPI_CALL xrSuggestInteractionProfileBindings_impl(
+             const auto& binding = suggestedBindings->suggestedBindings[i];
+             if (!is_valid_action(binding.action)) return XR_ERROR_HANDLE_INVALID;
+ #if defined(__ANDROID__)
+-            __android_log_print(ANDROID_LOG_INFO, "Refract.Input", "binding action=%p type=%d path=%s",
+-                reinterpret_cast<void*>(binding.action), reinterpret_cast<ActionRecord*>(binding.action)->type, path_text(binding.binding));
++            __android_log_print(ANDROID_LOG_INFO, "Refract.Input", "binding action=%s type=%d path=%s",
++                reinterpret_cast<ActionRecord*>(binding.action)->name.c_str(), reinterpret_cast<ActionRecord*>(binding.action)->type, path_text(binding.binding));
+ #endif
+             auto& paths = reinterpret_cast<ActionRecord*>(binding.action)->bindings;
+             if (std::find(paths.begin(), paths.end(), binding.binding) == paths.end()) paths.push_back(binding.binding);
+@@ -3074,7 +3127,7 @@ XrResult XRAPI_CALL xrCreateActionSpace_impl(
          createInfo->poseInActionSpace.orientation.x, createInfo->poseInActionSpace.orientation.y,
          createInfo->poseInActionSpace.orientation.z, createInfo->poseInActionSpace.orientation.w);
  #endif
@@ -1694,7 +1796,7 @@ index e06eb7c..1f31b5b 100644
          return XR_ERROR_OUT_OF_MEMORY;
      }
      return XR_SUCCESS;
-@@ -3170,6 +3203,7 @@ XrResult XRAPI_CALL xrSyncActions_impl(XrSession session, const XrActionsSyncInf
+@@ -3170,6 +3223,7 @@ XrResult XRAPI_CALL xrSyncActions_impl(XrSession session, const XrActionsSyncInf
  {
      log_call("xrSyncActions");
      refract::runtime::apply_unity_quality();
@@ -1702,7 +1804,7 @@ index e06eb7c..1f31b5b 100644
      if (!is_valid_session(session)) {
          return XR_ERROR_HANDLE_INVALID;
      }
-@@ -3771,7 +3805,7 @@ XrResult XRAPI_CALL xrGetSwapchainStateFB_impl(XrSwapchain swapchain, XrSwapchai
+@@ -3771,7 +3825,7 @@ XrResult XRAPI_CALL xrGetSwapchainStateFB_impl(XrSwapchain swapchain, XrSwapchai
      if (state->type == XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB) {
          auto* foveation = reinterpret_cast<XrSwapchainStateFoveationFB*>(state);
          foveation->flags = 0;
@@ -1711,10 +1813,14 @@ index e06eb7c..1f31b5b 100644
      }
      // Other state types (sampler) are returned as the caller initialized them.
      return XR_SUCCESS;
-@@ -3800,6 +3834,10 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
+@@ -3800,6 +3854,14 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
          *function = cast_function(xrEnumerateDisplayRefreshRatesFB_impl);
          return XR_SUCCESS;
      }
++    if (auto stand = refract::runtime::headset::find(requested)) {
++        *function = stand;
++        return XR_SUCCESS;
++    }
 +    if (auto stand = refract::runtime::passthrough::find(requested)) {
 +        *function = stand;
 +        return XR_SUCCESS;
@@ -1722,7 +1828,7 @@ index e06eb7c..1f31b5b 100644
      if (requested == "xrGetDisplayRefreshRateFB") {
          *function = cast_function(xrGetDisplayRefreshRateFB_impl);
          return XR_SUCCESS;
-@@ -3863,6 +3901,10 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
+@@ -3863,6 +3925,10 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr_impl(
          *function = cast_function(xrGetSystem_impl);
      } else if (requested == "xrGetSystemProperties") {
          *function = cast_function(xrGetSystemProperties_impl);
@@ -2001,7 +2107,7 @@ index c663d79..131c9b6 100644
      XrResult create(VulkanSwapchain& sc, const XrSwapchainCreateInfo& info);
      void destroy(VulkanSwapchain& sc);
 diff --git a/native/java/src/android/app/Activity.java b/native/java/src/android/app/Activity.java
-index a6220e2..1f54ee3 100644
+index a6220e2..1002e39 100644
 --- a/native/java/src/android/app/Activity.java
 +++ b/native/java/src/android/app/Activity.java
 @@ -105,6 +105,7 @@ public class Activity extends android.view.ContextThemeWrapper {
@@ -2012,6 +2118,239 @@ index a6220e2..1f54ee3 100644
      public WindowManager getWindowManager() { return mWindow.getWindowManager(); }
      public void setContentView(View view) { mWindow.setContentView(view); }
      public void setContentView(View view, ViewGroup.LayoutParams params) { mWindow.setContentView(view, params); }
+@@ -119,12 +120,13 @@ public class Activity extends android.view.ContextThemeWrapper {
+     public final Application getApplication() { return mApplication; }
+     public ComponentName getComponentName() { return mComponent; }
+     public String getLocalClassName() { return getClass().getName(); }
+-    public ComponentName getCallingActivity() { return null; }
+-    public String getCallingPackage() { return null; }
+-    public boolean isTaskRoot() { return true; }
++    public ComponentName getCallingActivity() { return mRequest >= 0 && mCaller != null ? mCaller.mComponent : null; }
++    public String getCallingPackage() { return mRequest >= 0 && mCaller != null ? refract.Runtime.PACKAGE : null; }
++    public boolean isTaskRoot() { return RefractActivityThread.isRoot(this); }
+     public int getTaskId() { return 1; }
+     public boolean isFinishing() { return mFinished; }
+-    public boolean isDestroyed() { return false; }
++    boolean mDestroyed;
++    public boolean isDestroyed() { return mDestroyed; }
+     public boolean isChangingConfigurations() { return false; }
+     public boolean isInMultiWindowMode() { return false; }
+     public boolean isInPictureInPictureMode() { return false; }
+@@ -150,22 +152,36 @@ public class Activity extends android.view.ContextThemeWrapper {
+     public void finish() {
+         if (mFinished) return;
+         mFinished = true;
+-        refract.Runtime.log(4, "Activity", "finish() -> closing the app");
+-        mHandler.post(() -> RefractActivityThread.destroy(this));
++        refract.Runtime.log(4, "Activity", "finish(): " + getClass().getName());
++        RefractActivityThread.close(this);
+     }
+-    public void finishAffinity() { finish(); }
++    public void finishAffinity() { RefractActivityThread.closeAll(); }
+     public void finishAndRemoveTask() { finish(); }
+     public boolean moveTaskToBack(boolean nonRoot) { return false; }
+ 
+-    public void startActivity(Intent intent) { refract.Runtime.log(4, "Activity", "startActivity ignored: " + intent); }
+-    public void startActivity(Intent intent, Bundle options) { startActivity(intent); }
+-    public void startActivityForResult(Intent intent, int requestCode) { startActivity(intent); }
+-    public void startActivityForResult(Intent intent, int requestCode, Bundle options) { startActivity(intent); }
+-    public final void setResult(int resultCode) {}
+-    public final void setResult(int resultCode, Intent data) {}
++    Activity mCaller;
++    int mRequest = -1, mResult = RESULT_CANCELED;
++    Intent mResultData;
++
++    public void startActivity(Intent intent) { startActivityForResult(intent, -1, null); }
++    public void startActivity(Intent intent, Bundle options) { startActivityForResult(intent, -1, options); }
++    public void startActivityForResult(Intent intent, int requestCode) { startActivityForResult(intent, requestCode, null); }
++    public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
++        if (!RefractActivityThread.open(this, intent, requestCode) && requestCode >= 0)
++            mHandler.post(() -> onActivityResult(requestCode, RESULT_CANCELED, null));
++    }
++    public void startActivities(Intent[] intents) { for (Intent i : intents) startActivity(i); }
++    public void startActivities(Intent[] intents, Bundle options) { startActivities(intents); }
++    public boolean startActivityIfNeeded(Intent intent, int requestCode) { startActivityForResult(intent, requestCode); return true; }
++    protected void onActivityResult(int requestCode, int resultCode, Intent data) {}
++    public void overridePendingTransition(int enterAnim, int exitAnim) {}
++    public void overridePendingTransition(int enterAnim, int exitAnim, int backgroundColor) {}
++    public final void setResult(int resultCode) { setResult(resultCode, null); }
++    public final void setResult(int resultCode, Intent data) { mResult = resultCode; mResultData = data; }
+ 
+     public final void requestPermissions(String[] permissions, int requestCode) {
+         int[] granted = new int[permissions.length];
++        for (int i = 0; i < granted.length; i++) granted[i] = checkSelfPermission(permissions[i]);
+         mHandler.post(() -> onRequestPermissionsResult(requestCode, permissions, granted));
+     }
+     public boolean shouldShowRequestPermissionRationale(String permission) { return false; }
+diff --git a/native/java/src/android/app/RefractActivityThread.java b/native/java/src/android/app/RefractActivityThread.java
+index 8fc08dc..2cf8395 100644
+--- a/native/java/src/android/app/RefractActivityThread.java
++++ b/native/java/src/android/app/RefractActivityThread.java
+@@ -15,7 +15,7 @@ public final class RefractActivityThread {
+ 
+     public static void launch(Activity a, Context base, Application app, Intent intent, ComponentName component) {
+         a.refractAttach(base, app, intent, component);
+-        int theme = refract.app.Manifest.theme(true);
++        int theme = refract.app.Manifest.theme(component.getClassName());
+         if (theme != 0) a.setTheme(theme);
+         a.refractDispatch(c -> c.onActivityPreCreated(a, null));
+         a.onCreate((Bundle) null);
+@@ -54,18 +54,147 @@ public final class RefractActivityThread {
+         a.mWindow.setFocus(true);
+     }
+ 
+-    public static void destroy(Activity a) {
+-        pause(a);
+-        if (!a.mStopped) {
+-            a.mStopped = true;
+-            a.refractDispatch(c -> c.onActivityPreStopped(a));
+-            a.onStop();
+-            a.refractDispatch(c -> c.onActivityPostStopped(a));
++    private static final java.util.ArrayList<Activity> stack = new java.util.ArrayList<>();
++    private static int opening;
++
++    public static void first(Activity a, Context base, Application app, Intent intent, ComponentName component) {
++        synchronized (stack) { stack.add(a); }
++        launch(a, base, app, intent, component);
++    }
++
++    static boolean isRoot(Activity a) {
++        synchronized (stack) { return stack.isEmpty() || stack.get(0) == a; }
++    }
++
++    private static Activity top() {
++        synchronized (stack) { return stack.isEmpty() ? null : stack.get(stack.size() - 1); }
++    }
++
++    public static boolean open(Context from, Intent intent, int request) {
++        if (intent == null) return false;
++        ComponentName c = intent.getComponent();
++        if (c == null && refract.Runtime.PACKAGE.equals(intent.getPackage()) && Intent.ACTION_MAIN.equals(intent.getAction()))
++            c = new ComponentName(refract.Runtime.PACKAGE, refract.Runtime.ACTIVITY);
++        Class<?> type = null;
++        String name = c == null ? null : refract.app.Manifest.get("alias." + c.getClassName(), c.getClassName());
++        if (c != null && refract.Runtime.PACKAGE.equals(c.getPackageName())) {
++            try {
++                type = Class.forName(name, true, RefractActivityThread.class.getClassLoader());
++            } catch (ClassNotFoundException e) {
++                throw new android.content.ActivityNotFoundException("Unable to find explicit activity class " + c.toShortString());
++            }
++        }
++        if (type == null || !Activity.class.isAssignableFrom(type)) {
++            refract.Runtime.log(4, "Activity", "startActivity leaves the game, ignored: " + intent);
++            return false;
+         }
++        final Class<?> wanted = type;
++        final ComponentName component = new ComponentName(refract.Runtime.PACKAGE, name);
++        final Activity caller = from instanceof Activity ? (Activity) from : null;
++        synchronized (stack) { opening++; }
++        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> show(caller, wanted, intent, component, request));
++        return true;
++    }
++
++    private static void show(Activity caller, Class<?> type, Intent intent, ComponentName component, int request) {
++        refract.Runtime.log(4, "Activity", "opening " + type.getName());
++        int flags = intent.getFlags(), mode = refract.app.Manifest.launchMode(type.getName());
++        Activity last = top(), found = null;
++        synchronized (stack) {
++            for (Activity a : stack) if (a.getClass() == type && !a.mFinished) found = a;
++        }
++        boolean same = found != null && (mode >= 2 || (flags & (Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)) != 0
++                || (found == last && (mode == 1 || (flags & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0)));
++        try {
++            if ((flags & Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0) {
++                same = false;
++                synchronized (stack) { for (Activity a : stack) if (!a.mFinished) { a.mFinished = true; close(a); } }
++            }
++            if (same) {
++                if (last != found) {
++                    if (last != null) { pause(last); stop(last); }
++                    synchronized (stack) { stack.remove(found); stack.add(found); }
++                    found.onNewIntent(intent);
++                    start(found);
++                } else {
++                    found.onNewIntent(intent);
++                }
++                return;
++            }
++            if (last != null) pause(last);
++            Activity a = (Activity) type.getDeclaredConstructor().newInstance();
++            a.mCaller = caller;
++            a.mRequest = request;
++            synchronized (stack) { stack.add(a); }
++            launch(a, refract.Launcher.base, refract.Launcher.application, intent, component);
++            if (last != null) stop(last);
++        } catch (ReflectiveOperationException e) {
++            throw new RuntimeException("Unable to start activity " + component.toShortString(), e.getCause() != null ? e.getCause() : e);
++        } finally {
++            synchronized (stack) { opening--; }
++        }
++    }
++
++    private static void stop(Activity a) {
++        if (a.mStopped) return;
++        a.mStopped = true;
++        a.refractDispatch(c -> c.onActivityPreStopped(a));
++        a.onStop();
++        a.refractDispatch(c -> c.onActivityPostStopped(a));
++        a.mWindow.hide();
++    }
++
++    private static void start(Activity a) {
++        if (a.mStopped) {
++            a.mStopped = false;
++            a.onRestart();
++            a.refractDispatch(c -> c.onActivityPreStarted(a));
++            a.onStart();
++            a.refractDispatch(c -> c.onActivityPostStarted(a));
++            a.mWindow.show();
++        }
++        resume(a);
++    }
++
++    static void closeAll() {
++        synchronized (stack) { for (Activity a : new java.util.ArrayList<>(stack)) a.finish(); }
++    }
++
++    static void close(Activity a) {
++        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
++            boolean last, busy;
++            synchronized (stack) {
++                last = stack.size() <= 1;
++                busy = opening > 0;
++            }
++            if (last && busy) { close(a); return; }
++            if (last) { destroy(a); return; }
++            boolean front = top() == a;
++            pause(a);
++            synchronized (stack) { stack.remove(a); }
++            if (front) {
++                Activity next = top();
++                if (next == a.mCaller && a.mRequest >= 0) next.onActivityResult(a.mRequest, a.mResult, a.mResultData);
++                start(next);
++            }
++            stop(a);
++            end(a);
++        });
++    }
++
++    private static void end(Activity a) {
+         a.refractDispatch(c -> c.onActivityPreDestroyed(a));
+         a.onDestroy();
++        a.mDestroyed = true;
+         a.refractDispatch(c -> c.onActivityPostDestroyed(a));
+-        refract.Runtime.log(4, "refract", "activity destroyed; exiting");
++        a.onDetachedFromWindow();
++    }
++
++    public static void destroy(Activity a) {
++        pause(a);
++        stop(a);
++        end(a);
++        refract.Runtime.log(4, "refract", "last activity closed; exiting");
+         java.lang.Runtime.getRuntime().halt(0);
+     }
+ }
 diff --git a/native/java/src/android/hardware/input/InputManager.java b/native/java/src/android/hardware/input/InputManager.java
 new file mode 100644
 index 0000000..b920731
@@ -2027,6 +2366,87 @@ index 0000000..b920731
 +    public InputDevice getInputDevice(int id) { return InputDevice.getDevice(id); }
 +    public int[] getInputDeviceIds() { return InputDevice.getDeviceIds(); }
 +}
+diff --git a/native/java/src/android/media/AudioRecord.java b/native/java/src/android/media/AudioRecord.java
+index ee7ac9f..d10374f 100644
+--- a/native/java/src/android/media/AudioRecord.java
++++ b/native/java/src/android/media/AudioRecord.java
+@@ -6,6 +6,7 @@ import java.nio.ByteBuffer;
+ import java.util.ArrayList;
+ import java.util.List;
+ import refract.media.HostAudio;
++import refract.media.Mic;
+ 
+ /** Records from the default Windows recording device (refract.media.HostAudio). */
+ public class AudioRecord {
+@@ -39,7 +40,7 @@ public class AudioRecord {
+         mSession = session > 0 ? session : HostAudio.newSession();
+         int format = HostAudio.format(mEncoding);
+         if (format != 0 && mFrameBytes > 0)
+-            mStream = HostAudio.open(true, mSampleRate, mChannels, format, Math.max(bufferBytes, 0) / mFrameBytes);
++            mStream = Mic.open(mSampleRate, mChannels, format, Math.max(bufferBytes, 0) / mFrameBytes);
+     }
+ 
+     public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
+@@ -56,28 +57,28 @@ public class AudioRecord {
+     public int getAudioFormat() { return mEncoding; }
+     public int getAudioSource() { return mSource; }
+     public int getAudioSessionId() { return mSession; }
+-    public int getBufferSizeInFrames() { return mStream != 0 ? HostAudio.bufferFrames(mStream) : 0; }
++    public int getBufferSizeInFrames() { return mStream != 0 ? Mic.bufferFrames(mStream) : 0; }
+     public AudioFormat getFormat() {
+         return new AudioFormat.Builder().setSampleRate(mSampleRate).setChannelMask(mChannelMask).setEncoding(mEncoding).build();
+     }
+ 
+     public void startRecording() throws IllegalStateException {
+         if (mStream == 0) throw new IllegalStateException("startRecording() called on an uninitialized AudioRecord.");
+-        if (HostAudio.start(mStream) == 0) mRecordingState = RECORDSTATE_RECORDING;
++        if (Mic.start(mStream) == 0) mRecordingState = RECORDSTATE_RECORDING;
+     }
+     public void startRecording(MediaSyncEvent syncEvent) throws IllegalStateException { startRecording(); }
+ 
+     public void stop() throws IllegalStateException {
+         if (mStream == 0) throw new IllegalStateException("stop() called on an uninitialized AudioRecord.");
+         mRecordingState = RECORDSTATE_STOPPED;
+-        HostAudio.stop(mStream);
++        Mic.stop(mStream);
+     }
+ 
+     public void release() {
+         long s = mStream;
+         mStream = 0;
+         mRecordingState = RECORDSTATE_STOPPED;
+-        if (s != 0) HostAudio.close(s);
++        if (s != 0) Mic.close(s);
+     }
+ 
+     private int result(int n) { return n >= 0 ? n : n == -899 ? ERROR_DEAD_OBJECT : ERROR_INVALID_OPERATION; }
+@@ -86,7 +87,7 @@ public class AudioRecord {
+         if (mStream == 0) return ERROR_INVALID_OPERATION;
+         if (array == null || byteOffset < 0 || bytes < 0) return ERROR_BAD_VALUE;
+         if (mode != READ_BLOCKING && mode != READ_NON_BLOCKING) return ERROR_BAD_VALUE;
+-        return result(HostAudio.readArray(mStream, array, byteOffset, bytes, mode == READ_BLOCKING));
++        return result(Mic.readArray(mStream, array, byteOffset, bytes, mode == READ_BLOCKING));
+     }
+ 
+     public int read(byte[] audioData, int offsetInBytes, int sizeInBytes) {
+@@ -116,7 +117,7 @@ public class AudioRecord {
+         if (audioBuffer == null || sizeInBytes < 0) return ERROR_BAD_VALUE;
+         int size = Math.min(sizeInBytes, audioBuffer.capacity());
+         if (audioBuffer.isDirect())
+-            return result(HostAudio.readBuffer(mStream, audioBuffer, 0, size, readMode == READ_BLOCKING));
++            return result(Mic.readBuffer(mStream, audioBuffer, 0, size, readMode == READ_BLOCKING));
+         if (audioBuffer.hasArray()) return readBytes(audioBuffer.array(), audioBuffer.arrayOffset(), size, readMode);
+         return ERROR_BAD_VALUE;
+     }
+@@ -135,7 +136,7 @@ public class AudioRecord {
+     public boolean setPreferredMicrophoneFieldDimension(float zoom) { return true; }
+     public int getTimestamp(AudioTimestamp outTimestamp, int timebase) {
+         if (mStream == 0 || mRecordingState != RECORDSTATE_RECORDING) return ERROR_INVALID_OPERATION;
+-        outTimestamp.framePosition = HostAudio.position(mStream);
++        outTimestamp.framePosition = Mic.position(mStream);
+         outTimestamp.nanoTime = System.nanoTime();
+         return SUCCESS;
+     }
 diff --git a/native/java/src/android/os/Environment.java b/native/java/src/android/os/Environment.java
 index 5f3f1f7..4bdcc06 100644
 --- a/native/java/src/android/os/Environment.java
@@ -2148,6 +2568,36 @@ index 2e50739..31bdf53 100644
      private static int visibilityOf(AttributeSet attrs) {
          for (int i = 0; i < attrs.getAttributeCount(); ++i)
              if (attrs.getAttributeNameResource(i) == ATTR_VISIBILITY)
+diff --git a/native/java/src/refract/Launcher.java b/native/java/src/refract/Launcher.java
+index add674d..a2cc672 100644
+--- a/native/java/src/refract/Launcher.java
++++ b/native/java/src/refract/Launcher.java
+@@ -14,6 +14,7 @@ public final class Launcher {
+ 
+     public static Application application;
+     public static Activity activity;
++    public static ContextImpl base;
+ 
+     public static void main(String[] args) throws Throwable {
+         Thread.currentThread().setName("main");
+@@ -24,7 +25,7 @@ public final class Launcher {
+             java.lang.Runtime.getRuntime().halt(1);
+         });
+ 
+-        ContextImpl base = new ContextImpl();
++        base = new ContextImpl();
+         String appClass = System.getProperty("refract.application", "");
+         application = appClass.isEmpty() ? new Application()
+                 : (Application) Class.forName(appClass).getDeclaredConstructor().newInstance();
+@@ -38,7 +39,7 @@ public final class Launcher {
+         intent.addCategory(Intent.CATEGORY_LAUNCHER);
+         intent.setComponent(component);
+         activity = (Activity) Class.forName(Runtime.ACTIVITY).getDeclaredConstructor().newInstance();
+-        RefractActivityThread.launch(activity, base, application, intent, component);
++        RefractActivityThread.first(activity, base, application, intent, component);
+         Runtime.log(4, "refract", "activity resumed; entering the main loop");
+         Looper.loop();
+     }
 diff --git a/native/java/src/refract/Runtime.java b/native/java/src/refract/Runtime.java
 index f87db14..51cc778 100644
 --- a/native/java/src/refract/Runtime.java
@@ -2169,6 +2619,203 @@ index f87db14..51cc778 100644
      private static final Set<String> loaded = new HashSet<>();
  
      public static void loadLibrary(String name) {
+diff --git a/native/java/src/refract/app/ContextImpl.java b/native/java/src/refract/app/ContextImpl.java
+index 3f5090d..5ef9c14 100644
+--- a/native/java/src/refract/app/ContextImpl.java
++++ b/native/java/src/refract/app/ContextImpl.java
+@@ -142,13 +142,17 @@ public class ContextImpl extends Context {
+         return new File(Runtime.hostPath(Runtime.DATA_DIR + "/shared_prefs/" + name + ".xml")).delete();
+     }
+ 
+-    @Override public int checkSelfPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
+-    @Override public int checkPermission(String permission, int pid, int uid) { return PackageManager.PERMISSION_GRANTED; }
+-    @Override public int checkCallingOrSelfPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
++    static int permission(String p) {
++        return "android.permission.RECORD_AUDIO".equals(p) && "0".equals(System.getProperty("apkvr.mic"))
++                ? PackageManager.PERMISSION_DENIED : PackageManager.PERMISSION_GRANTED;
++    }
++    @Override public int checkSelfPermission(String permission) { return permission(permission); }
++    @Override public int checkPermission(String permission, int pid, int uid) { return permission(permission); }
++    @Override public int checkCallingOrSelfPermission(String permission) { return permission(permission); }
+     @Override public int checkCallingPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
+     @Override public void enforceCallingOrSelfPermission(String permission, String message) {}
+ 
+-    @Override public void startActivity(Intent intent) { Runtime.log(4, "refract", "startActivity ignored: " + intent); }
++    @Override public void startActivity(Intent intent) { android.app.RefractActivityThread.open(this, intent, -1); }
+     @Override public void startActivity(Intent intent, Bundle options) { startActivity(intent); }
+     @Override public ComponentName startService(Intent service) {
+         Runtime.log(4, "refract", "startService ignored: " + service);
+diff --git a/native/java/src/refract/app/Manifest.java b/native/java/src/refract/app/Manifest.java
+index 65852a2..f218073 100644
+--- a/native/java/src/refract/app/Manifest.java
++++ b/native/java/src/refract/app/Manifest.java
+@@ -76,4 +76,28 @@ public final class Manifest {
+ 
+     public static Bundle metaData() { return bundle("meta."); }
+     public static Bundle activityMetaData() { return bundle("activity.meta."); }
++
++    public static Bundle activityMetaData(String name) {
++        return refract.Runtime.ACTIVITY.equals(name) ? activityMetaData() : bundle("activity@" + name + ".meta.");
++    }
++    public static int launchMode(String name) {
++        try {
++            return Integer.parseInt(get("activity@" + name + ".mode", "0"));
++        } catch (NumberFormatException e) {
++            return 0;
++        }
++    }
++    public static int theme(String name) {
++        if (refract.Runtime.ACTIVITY.equals(name)) return theme(true);
++        try {
++            String v = get("activity@" + name + ".theme", null);
++            return v == null ? theme(false) : (int) Long.decode(v).longValue();
++        } catch (NumberFormatException e) {
++            return theme(false);
++        }
++    }
++    static String[] permissions() {
++        String v = get("permissions", "");
++        return v.isEmpty() ? new String[0] : v.split(",");
++    }
+ }
+diff --git a/native/java/src/refract/app/PackageManagerImpl.java b/native/java/src/refract/app/PackageManagerImpl.java
+index aa3adf9..5abc283 100644
+--- a/native/java/src/refract/app/PackageManagerImpl.java
++++ b/native/java/src/refract/app/PackageManagerImpl.java
+@@ -23,9 +23,82 @@ public final class PackageManagerImpl extends PackageManager {
+ 
+     private static android.content.pm.Signature[] signers;
+ 
+-    /** The APK's signer certificates (v1 signature: META-INF/*.RSA|DSA|EC), as PackageParser reports them. */
+-    static synchronized android.content.pm.Signature[] signers() {
+-        if (signers != null) return signers;
++    private static android.content.pm.Signature[] current;
++
++    static synchronized android.content.pm.Signature[] signers(boolean newest) {
++        if (signers == null) {
++            java.util.Map<Integer, android.content.pm.Signature[]> blocks = new java.util.HashMap<>();
++            try {
++                blocks = blockSigners(System.getProperty("refract.apkHost"));
++            } catch (Exception e) {
++                Runtime.log(5, "refract", "APK signing block: " + e);
++            }
++            android.content.pm.Signature[] v1 = jarSigners(), v2 = blocks.get(0x7109871a), v3 = blocks.get(0xf05368c0), v31 = blocks.get(0x1b93ad61);
++            signers = v2 != null ? v2 : v1.length > 0 ? v1 : v3 != null ? v3 : v31 != null ? v31 : v1;
++            current = v31 != null ? v31 : v3 != null ? v3 : signers;
++            if (signers.length == 0) Runtime.log(5, "refract", "APK is not signed");
++        }
++        return newest ? current : signers;
++    }
++
++    private static java.nio.ByteBuffer piece(java.nio.ByteBuffer b) {
++        int n = b.getInt();
++        java.nio.ByteBuffer r = b.slice().order(java.nio.ByteOrder.LITTLE_ENDIAN);
++        r.limit(n);
++        b.position(b.position() + n);
++        return r;
++    }
++
++    private static java.util.Map<Integer, android.content.pm.Signature[]> blockSigners(String apk) throws java.io.IOException {
++        java.util.Map<Integer, android.content.pm.Signature[]> out = new java.util.HashMap<>();
++        try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(apk, "r")) {
++            int n = (int) Math.min(f.length(), 65557);
++            byte[] tail = new byte[n];
++            f.seek(f.length() - n);
++            f.readFully(tail);
++            java.nio.ByteBuffer t = java.nio.ByteBuffer.wrap(tail).order(java.nio.ByteOrder.LITTLE_ENDIAN);
++            int end = n - 22;
++            while (end >= 0 && t.getInt(end) != 0x06054b50) end--;
++            if (end < 0) return out;
++            long dir = t.getInt(end + 16) & 0xffffffffL;
++            if (dir < 32) return out;
++            byte[] foot = new byte[24];
++            f.seek(dir - 24);
++            f.readFully(foot);
++            java.nio.ByteBuffer q = java.nio.ByteBuffer.wrap(foot).order(java.nio.ByteOrder.LITTLE_ENDIAN);
++            if (q.getLong(8) != 0x20676953204b5041L || q.getLong(16) != 0x3234206b636f6c42L) return out;
++            long size = q.getLong(0);
++            if (size < 24 || size > 64 << 20 || dir - size - 8 < 0) return out;
++            byte[] all = new byte[(int) size - 24];
++            f.seek(dir - size);
++            f.readFully(all);
++            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(all).order(java.nio.ByteOrder.LITTLE_ENDIAN);
++            while (b.remaining() >= 12) {
++                long len = b.getLong();
++                if (len < 4 || len > b.remaining()) break;
++                int next = b.position() + (int) len, id = b.getInt();
++                if (id == 0x7109871a || id == 0xf05368c0 || id == 0x1b93ad61) {
++                    List<android.content.pm.Signature> list = new ArrayList<>();
++                    java.nio.ByteBuffer all1 = piece(b);
++                    while (all1.remaining() >= 4) {
++                        java.nio.ByteBuffer data = piece(piece(all1));
++                        piece(data);
++                        java.nio.ByteBuffer certs = piece(data);
++                        if (certs.remaining() < 4) continue;
++                        java.nio.ByteBuffer cert = piece(certs);
++                        byte[] raw = new byte[cert.remaining()];
++                        cert.get(raw);
++                        list.add(new android.content.pm.Signature(raw));
++                    }
++                    if (!list.isEmpty()) out.put(id, list.toArray(new android.content.pm.Signature[0]));
++                }
++                b.position(next);
++            }
++        }
++        return out;
++    }
++
++    private static android.content.pm.Signature[] jarSigners() {
+         List<android.content.pm.Signature> out = new ArrayList<>();
+         try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(System.getProperty("refract.apkHost"))) {
+             for (var it = z.entries(); it.hasMoreElements(); ) {
+@@ -41,14 +114,13 @@ public final class PackageManagerImpl extends PackageManager {
+         } catch (Exception ex) {
+             Runtime.log(5, "refract", "APK signature: " + ex);
+         }
+-        if (out.isEmpty()) Runtime.log(5, "refract", "APK has no v1 signature; reporting no signers");
+-        return signers = out.toArray(new android.content.pm.Signature[0]);
++        return out.toArray(new android.content.pm.Signature[0]);
+     }
+ 
+     private PackageInfo packageInfo(int flags) {
+         PackageInfo pi = packageInfo();
+-        if ((flags & GET_SIGNATURES) != 0) pi.signatures = signers();
+-        if ((flags & GET_SIGNING_CERTIFICATES) != 0) pi.signingInfo = new android.content.pm.SigningInfo(signers());
++        if ((flags & GET_SIGNATURES) != 0) pi.signatures = signers(false).clone();
++        if ((flags & GET_SIGNING_CERTIFICATES) != 0) pi.signingInfo = new android.content.pm.SigningInfo(signers(true));
+         return pi;
+     }
+ 
+@@ -60,7 +132,10 @@ public final class PackageManagerImpl extends PackageManager {
+         pi.applicationInfo = ContextImpl.applicationInfo();
+         pi.firstInstallTime = 1700000000000L;
+         pi.lastUpdateTime = 1700000000000L;
+-        pi.requestedPermissions = new String[0];
++        pi.requestedPermissions = Manifest.permissions();
++        pi.requestedPermissionsFlags = new int[pi.requestedPermissions.length];
++        for (int i = 0; i < pi.requestedPermissionsFlags.length; i++)
++            pi.requestedPermissionsFlags[i] = ContextImpl.permission(pi.requestedPermissions[i]) == PERMISSION_GRANTED ? 3 : 1;
+         pi.activities = new ActivityInfo[] {activityInfo(new ComponentName(Runtime.PACKAGE, Runtime.ACTIVITY))};
+         return pi;
+     }
+@@ -70,7 +145,7 @@ public final class PackageManagerImpl extends PackageManager {
+         ai.name = c.getClassName();
+         ai.packageName = Runtime.PACKAGE;
+         ai.applicationInfo = ContextImpl.applicationInfo();
+-        ai.metaData = Manifest.activityMetaData();
++        ai.metaData = Manifest.activityMetaData(c.getClassName());
+         ai.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+         ai.launchMode = ActivityInfo.LAUNCH_SINGLE_TASK;
+         ai.configChanges = 0xffffffff;
+@@ -177,7 +252,7 @@ public final class PackageManagerImpl extends PackageManager {
+     @Override public Intent getLaunchIntentForPackage(String pkg) {
+         return Runtime.PACKAGE.equals(pkg) ? new Intent(Intent.ACTION_MAIN).setClassName(pkg, Runtime.ACTIVITY) : null;
+     }
+-    @Override public int checkPermission(String permName, String pkgName) { return PERMISSION_GRANTED; }
++    @Override public int checkPermission(String permName, String pkgName) { return ContextImpl.permission(permName); }
+     @Override public String[] getPackagesForUid(int uid) { return new String[] {Runtime.PACKAGE}; }
+     @Override public String getNameForUid(int uid) { return Runtime.PACKAGE; }
+     @Override public String getInstallerPackageName(String pkg) { return "com.oculus.ocms"; }
 diff --git a/native/java/src/refract/app/SystemServices.java b/native/java/src/refract/app/SystemServices.java
 index 9c92555..0ddec8b 100644
 --- a/native/java/src/refract/app/SystemServices.java
@@ -2189,11 +2836,76 @@ index 9c92555..0ddec8b 100644
              default -> null;
          };
      }
+diff --git a/native/java/src/refract/media/Mic.java b/native/java/src/refract/media/Mic.java
+new file mode 100644
+index 0000000..16e80a8
+--- /dev/null
++++ b/native/java/src/refract/media/Mic.java
+@@ -0,0 +1,45 @@
++package refract.media;
++
++import java.nio.ByteBuffer;
++
++public final class Mic {
++    private Mic() {}
++
++    private static final boolean own = load();
++
++    private static boolean load() {
++        String path = System.getProperty("apkvr.audio");
++        if (path == null) return false;
++        try {
++            System.load(path);
++            return true;
++        } catch (Throwable e) {
++            refract.Runtime.log(5, "refract", "microphone engine: " + e);
++            return false;
++        }
++    }
++
++    private static native long open0(int rate, int channels, int format, int frames);
++    private static native int start0(long s);
++    private static native void stop0(long s);
++    private static native void close0(long s);
++    private static native int frames0(long s);
++    private static native long position0(long s);
++    private static native int readArray0(long s, Object array, int offset, int bytes, boolean wait);
++    private static native int readBuffer0(long s, ByteBuffer direct, int offset, int bytes, boolean wait);
++
++    public static long open(int rate, int channels, int format, int frames) {
++        return own ? open0(rate, channels, format, frames) : HostAudio.open(true, rate, channels, format, frames);
++    }
++    public static int start(long s) { return own ? start0(s) : HostAudio.start(s); }
++    public static void stop(long s) { if (own) stop0(s); else HostAudio.stop(s); }
++    public static void close(long s) { if (own) close0(s); else HostAudio.close(s); }
++    public static int bufferFrames(long s) { return own ? frames0(s) : HostAudio.bufferFrames(s); }
++    public static long position(long s) { return own ? position0(s) : HostAudio.position(s); }
++    public static int readArray(long s, Object array, int offset, int bytes, boolean wait) {
++        return own ? readArray0(s, array, offset, bytes, wait) : HostAudio.readArray(s, array, offset, bytes, wait);
++    }
++    public static int readBuffer(long s, ByteBuffer direct, int offset, int bytes, boolean wait) {
++        return own ? readBuffer0(s, direct, offset, bytes, wait) : HostAudio.readBuffer(s, direct, offset, bytes, wait);
++    }
++}
 diff --git a/native/java/src/refract/view/WindowImpl.java b/native/java/src/refract/view/WindowImpl.java
-index a7d95ca..8fa586f 100644
+index a7d95ca..1e4836f 100644
 --- a/native/java/src/refract/view/WindowImpl.java
 +++ b/native/java/src/refract/view/WindowImpl.java
-@@ -44,7 +44,12 @@ public class WindowImpl extends Window {
+@@ -35,6 +35,13 @@ public class WindowImpl extends Window {
+         decor.layout(0, 0, NativeWindows.WIDTH, NativeWindows.HEIGHT);
+     }
+ 
++    public void hide() {
++        if (!shown) return;
++        shown = false;
++        refractSetActive(false);
++        ViewGroup.refractDetachRoot(decor);
++    }
++
+     public void setFocus(boolean focus) {
+         ViewGroup.refractFocusRoot(decor, focus);
+         if (getCallback() != null) getCallback().onWindowFocusChanged(focus);
+@@ -44,7 +51,12 @@ public class WindowImpl extends Window {
      public View peekDecorView() { return decor; }
      public void setContentView(View view) { setContentView(view, null); }
      public void setContentView(int layoutResID) {
@@ -2207,7 +2919,7 @@ index a7d95ca..8fa586f 100644
      }
      public void setContentView(View view, ViewGroup.LayoutParams params) {
          content.removeAllViews();
-@@ -67,7 +72,14 @@ public class WindowImpl extends Window {
+@@ -67,7 +79,14 @@ public class WindowImpl extends Window {
          refract.Runtime.log(5, "Window", "takeSurface is not supported yet");
      }
      public void takeInputQueue(android.view.InputQueue.Callback cb) {}

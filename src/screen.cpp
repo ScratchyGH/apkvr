@@ -2,6 +2,7 @@
 #include <d3d11_1.h>
 #include "shaders.h"
 #include "glass.h"
+#include "capture.h"
 #include <dxgi1_3.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -16,6 +17,10 @@ HANDLE frameReady=CreateEventW(nullptr,FALSE,FALSE,nullptr);
 std::atomic<int> shownFrames{0};
 std::atomic<bool> pictureBroken{false},sharing{false};
 int waitForScreen;
+std::string gameName;
+static ComPtr<ID3D11Texture2D> peek[3];
+static UINT peekW,peekH;
+static int peekAt;
 struct Atlas{
 FrameView view{};
 AtlasHeader header{};
@@ -165,6 +170,7 @@ guiReady=ImGui_ImplDX11_Init(device.Get(),context.Get())&&startGlass(device.Get(
 return target!=nullptr;
 }
 static void destroy(){
+for(auto& p:peek)p.Reset();
 if(guiReady)ImGui_ImplDX11_Shutdown();
 guiReady=false;
 stopGlass();
@@ -352,6 +358,37 @@ r.queued=true;
 publish(p,false,aspect,layout,!quads);
 return true;
 }
+static void record(){
+bool shot=wantPicture,film=recording;
+if(!shot&&!film){if(peek[0]){for(auto& p:peek)p.Reset();peekAt=0;}return;}
+ComPtr<ID3D11Texture2D> back;
+if(FAILED(chain->GetBuffer(0,IID_PPV_ARGS(&back))))return;
+if(!peek[0]||peekW!=width||peekH!=height){
+D3D11_TEXTURE2D_DESC t{};
+back->GetDesc(&t);
+t.BindFlags=0;
+t.MiscFlags=0;
+t.Usage=D3D11_USAGE_STAGING;
+t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+for(auto& p:peek){p.Reset();if(FAILED(device->CreateTexture2D(&t,nullptr,&p)))return;}
+peekW=width;
+peekH=height;
+peekAt=0;
+}
+context->CopyResource(peek[peekAt%3].Get(),back.Get());
+peekAt++;
+auto look=[&](ID3D11Texture2D* p,auto use){
+D3D11_MAPPED_SUBRESOURCE m{};
+if(FAILED(context->Map(p,0,D3D11_MAP_READ,0,&m)))return;
+use((const uint8_t*)m.pData,(int)m.RowPitch);
+context->Unmap(p,0);
+};
+if(shot){
+wantPicture=false;
+look(peek[(peekAt-1)%3].Get(),[&](const uint8_t* p,int pitch){grabPicture(p,pitch,(int)width,(int)height,gameName);});
+}
+if(film&&peekAt>2)look(peek[peekAt%3].Get(),[&](const uint8_t* p,int pitch){clipFrame(p,pitch,(int)width,(int)height);});
+}
 static void drawPanels(const Picture& p,const Atlas& a){
 auto& v=a.view.views[0];
 Pose eye{{v.pose[3],v.pose[4],v.pose[5],v.pose[6]},{v.pose[0],v.pose[1],v.pose[2]}};
@@ -447,5 +484,6 @@ hud((float)width,(float)height);
 context->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);
 ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 }
+record();
 chain->Present(p.valid?waitForScreen:1,0);
 }

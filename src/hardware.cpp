@@ -44,6 +44,7 @@ for(uint32_t j=0;j<q.memoryHeapCount;j++)if(q.memoryHeaps[j].flags&VK_MEMORY_HEA
 if(p.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)h.video=std::min<uint64_t>(h.video,std::min<uint64_t>(h.memory/3,3ull<<30));
 }
 close(i,nullptr);
+if(!h.software)FreeLibrary(dll);
 h.level=startLevel(h);
 return h;
 }
@@ -76,6 +77,11 @@ uint64_t memoryLeft(){
 MEMORYSTATUSEX m{};
 m.dwLength=sizeof(m);
 return GlobalMemoryStatusEx(&m)?m.ullAvailPageFile:UINT64_MAX;
+}
+uint64_t memoryFree(){
+MEMORYSTATUSEX m{};
+m.dwLength=sizeof(m);
+return GlobalMemoryStatusEx(&m)?m.ullAvailPhys:UINT64_MAX;
 }
 struct OpenAdapter{LUID id;UINT handle;};
 struct VideoMemory{HANDLE process;UINT adapter;UINT group;UINT64 budget,usage,reserved,available;UINT index;};

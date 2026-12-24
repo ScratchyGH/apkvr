@@ -1,12 +1,12 @@
 #pragma once
 #include "math.h"
-enum class Move{sticks,arms,teleport,swing,room,count};
+enum class Move{sticks,arms,teleport,swing,room,mixed,count};
 inline const char* moveKey(Move m){
-static const char* names[]{"sticks","arms","teleport","swing","room"};
+static const char* names[]{"sticks","arms","teleport","swing","room","mixed"};
 return names[(int)m];
 }
 inline const char* moveLabel(Move m){
-static const char* names[]{"Thumbsticks","Arm movement","Teleport","Arm swinging","Room-scale"};
+static const char* names[]{"Thumbsticks","Arm movement","Teleport","Arm swinging","Room-scale","Custom mix"};
 return names[(int)m];
 }
 inline Move moveFrom(const char* s){
@@ -184,6 +184,13 @@ for(int i=0;i<2;i++){out.hand[i]=mix(rest[i],stride(i,dx,dy,phase,reach),blend);
 phase=0;
 blend=std::max(0.0f,blend-dt/0.13f);
 if(blend>0)for(int i=0;i<2;i++){out.hand[i]=mix(rest[i],shown[i],blend);out.driven[i]=true;}
+}
+if(mode==Move::mixed){
+float most=std::max(1.0f,size)/gain;
+out.stickX=in.x/most;
+out.stickY=in.y/most;
+out.sprint=in.sprint&&size>0;
+out.jump=in.jump;
 }
 if(blend<=0)for(int i=0;i<2;i++)shown[i]=rest[i];
 else if(size>0||jumpTime>=0)for(int i=0;i<2;i++)shown[i]=out.hand[i];
