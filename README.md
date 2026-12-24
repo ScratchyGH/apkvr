@@ -100,6 +100,12 @@ Games on the PC don't see a Meta sign-in. Meta gives it to a game only inside th
 
 ## When a game doesn't run
 
+If a game stops before its first picture, ApkVR starts it again by itself with a more exact ARM translator, then with a careful one, and keeps the one that works. More, then How it runs, sets it by hand:
+
+- Fast: the normal way.
+- Exact: closest to a real Quest, loads slower.
+- Careful: slowest, for games that crash in the other two.
+
 A game gets a tag after you played it: **Works**, **Has problems** or **Needs a real Quest**. **More**, then **Copy report** copies the log, the game's version and the PC's hardware without your Windows name. Games that let Meta check the headset itself only run on a headset; apkvr doesn't get around that check.
 
 ## OpenGL games
@@ -182,7 +188,7 @@ Needs mingw-w64 with zlib, a JDK 27, the NDK and:
 - [OpenXR-SDK](https://github.com/KhronosGroup/OpenXR-SDK) 1.1.65, fetched by the script when `OPENXR` is not set
 - [dex2jar 2.4.38](https://github.com/ThexXTURBOXx/dex2jar/tree/2.4.38) with `patches/dex2jar.patch`
 
-`parts/` holds the files made from the patched sources: `libopenxr_runtime.so` and `libvrapiimpl.so` (Refract's `android-runtime` for arm64-v8a), `apkvr_audio.dll` (`src/audio.cpp`), `refract-android.jar` (Refract's `native/java` and `java/gl`, then `java/Stubs.java`), `libvulkan.so` (`guest/build.sh`), `gl/` (`guest/gl/build.sh` with the arm64 ANGLE libraries from Google's Android 14 emulator image), `runtime32/` (`libarm32.so`, `proxy`, `libvulkan.so` and `libGLES*.so` from arm32on64-lite, the other system libraries from the arm32on64 0.5.0 release with their debug symbols stripped, and Refract's `android-runtime`, `platform-sdk/native` and driver built for armeabi-v7a), `driver.jar` and `prepare.jar` (`java/Prepare.java`, Refract's `ShimBuilder.java` and the patched dex2jar class).
+`parts/` holds the files made from the patched sources: `libopenxr_runtime.so` and `libvrapiimpl.so` (Refract's `android-runtime` for arm64-v8a), `apkvr_audio.dll` (`src/audio.cpp`), `refract-android.jar` (`java/build.sh`: Refract's `native/java` and `java/gl`, then `java/Fill.java` with `java/mix` and kXML 2.3.0, then `java/Stubs.java`), `libvulkan.so`, `libandroid.so` and `libjnigraphics.so` (`guest/build.sh <folder>`), `gl/` (`guest/gl/build.sh` with the arm64 ANGLE libraries from Google's Android 14 emulator image), `runtime32/` (`libarm32.so`, `proxy`, `libvulkan.so` and `libGLES*.so` from arm32on64-lite, the other system libraries from the arm32on64 0.5.0 release with their debug symbols stripped, and Refract's `android-runtime`, `platform-sdk/native` and driver built for armeabi-v7a), `driver.jar` and `prepare.jar` (`java/Prepare.java`, Refract's `ShimBuilder.java` and the patched dex2jar class).
 
 `IMGUI=... VULKAN=... REFRACT=... PARTS=parts ./build.sh`
 

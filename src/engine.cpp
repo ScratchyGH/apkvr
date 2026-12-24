@@ -25,7 +25,7 @@ template<class T>static T lazy(const wchar_t* dll,const char* name){return (T)(v
 #define BCryptFinishHash lazy<decltype(&BCryptFinishHash)>(L"bcrypt.dll","BCryptFinishHash")
 #define BCryptHashData lazy<decltype(&BCryptHashData)>(L"bcrypt.dll","BCryptHashData")
 #define BCryptOpenAlgorithmProvider lazy<decltype(&BCryptOpenAlgorithmProvider)>(L"bcrypt.dll","BCryptOpenAlgorithmProvider")
-static const char* coreVersion="refract-1.0.2-13";
+static const char* coreVersion="refract-1.0.2-14";
 static const wchar_t* imageUrl=L"/android/repository/sys-img/android/arm64-v8a-34_r04.zip";
 static const char* imageHash="d9f2011131919abe952814e041f16f317242c3fa";
 static const uint64_t imageSize=705115396;

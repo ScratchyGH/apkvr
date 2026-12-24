@@ -2641,7 +2641,7 @@ index 2e50739..31bdf53 100644
          for (int i = 0; i < attrs.getAttributeCount(); ++i)
              if (attrs.getAttributeNameResource(i) == ATTR_VISIBILITY)
 diff --git a/native/java/src/refract/Launcher.java b/native/java/src/refract/Launcher.java
-index add674d..a2cc672 100644
+index add674d..22ec3b6 100644
 --- a/native/java/src/refract/Launcher.java
 +++ b/native/java/src/refract/Launcher.java
 @@ -14,6 +14,7 @@ public final class Launcher {
@@ -2652,16 +2652,17 @@ index add674d..a2cc672 100644
  
      public static void main(String[] args) throws Throwable {
          Thread.currentThread().setName("main");
-@@ -24,7 +25,7 @@ public final class Launcher {
+@@ -24,7 +25,8 @@ public final class Launcher {
              java.lang.Runtime.getRuntime().halt(1);
          });
  
 -        ContextImpl base = new ContextImpl();
++        refract.app.Keys.install();
 +        base = new ContextImpl();
          String appClass = System.getProperty("refract.application", "");
          application = appClass.isEmpty() ? new Application()
                  : (Application) Class.forName(appClass).getDeclaredConstructor().newInstance();
-@@ -38,7 +39,7 @@ public final class Launcher {
+@@ -38,7 +40,7 @@ public final class Launcher {
          intent.addCategory(Intent.CATEGORY_LAUNCHER);
          intent.setComponent(component);
          activity = (Activity) Class.forName(Runtime.ACTIVITY).getDeclaredConstructor().newInstance();
@@ -2671,14 +2672,15 @@ index add674d..a2cc672 100644
          Looper.loop();
      }
 diff --git a/native/java/src/refract/Runtime.java b/native/java/src/refract/Runtime.java
-index f87db14..51cc778 100644
+index f87db14..4f60bf2 100644
 --- a/native/java/src/refract/Runtime.java
 +++ b/native/java/src/refract/Runtime.java
-@@ -30,6 +30,16 @@ public final class Runtime {
+@@ -30,6 +30,17 @@ public final class Runtime {
      public static native String hostPath(String guestPath);
      public static native String guestPath(String hostPath);
  
 +    public static String hostFile(String guest) {
++        if (guest != null && guest.startsWith("\\") && !guest.startsWith("\\\\")) guest = guest.replace('\\', '/');
 +        String host = hostPath(guest);
 +        if (guest == null || !guest.startsWith("/") || !guest.equals(host)) return host;
 +        for (int cut = guest.lastIndexOf('/'); cut > 0; cut = guest.lastIndexOf('/', cut - 1)) {
@@ -2889,25 +2891,29 @@ index aa3adf9..5abc283 100644
      @Override public String getNameForUid(int uid) { return Runtime.PACKAGE; }
      @Override public String getInstallerPackageName(String pkg) { return "com.oculus.ocms"; }
 diff --git a/native/java/src/refract/app/SystemServices.java b/native/java/src/refract/app/SystemServices.java
-index 9c92555..0ddec8b 100644
+index 9c92555..c0d7aef 100644
 --- a/native/java/src/refract/app/SystemServices.java
 +++ b/native/java/src/refract/app/SystemServices.java
-@@ -29,6 +29,7 @@ final class SystemServices {
+@@ -29,7 +29,8 @@ final class SystemServices {
              case Context.CAMERA_SERVICE -> new android.hardware.camera2.CameraManager();
              case Context.WIFI_SERVICE -> new android.net.wifi.WifiManager();
              case Context.BIOMETRIC_SERVICE -> new android.hardware.biometrics.BiometricManager();
+-            default -> null;
 +            case Context.INPUT_SERVICE -> new android.hardware.input.InputManager();
-             default -> null;
++            default -> Kit.service(name);
          };
      }
-@@ -57,6 +58,7 @@ final class SystemServices {
+ 
+@@ -57,7 +58,8 @@ final class SystemServices {
              case "android.hardware.camera2.CameraManager" -> Context.CAMERA_SERVICE;
              case "android.net.wifi.WifiManager" -> Context.WIFI_SERVICE;
              case "android.hardware.biometrics.BiometricManager" -> Context.BIOMETRIC_SERVICE;
+-            default -> null;
 +            case "android.hardware.input.InputManager" -> Context.INPUT_SERVICE;
-             default -> null;
++            default -> Kit.serviceName(n);
          };
      }
+ }
 diff --git a/native/java/src/refract/media/Mic.java b/native/java/src/refract/media/Mic.java
 new file mode 100644
 index 0000000..16e80a8
@@ -3007,6 +3013,21 @@ index a7d95ca..1e4836f 100644
      public void setDecorFitsSystemWindows(boolean fit) {}
      public android.view.LayoutInflater getLayoutInflater() { return android.view.LayoutInflater.from(context); }
      public View getCurrentFocus() { return decor; }
+diff --git a/native/java/src/refract/view/WindowManagerImpl.java b/native/java/src/refract/view/WindowManagerImpl.java
+index d8fc0fe..beb05e7 100644
+--- a/native/java/src/refract/view/WindowManagerImpl.java
++++ b/native/java/src/refract/view/WindowManagerImpl.java
+@@ -15,6 +15,10 @@ public final class WindowManagerImpl implements WindowManager {
+     }
+ 
+     @Override public Display getDefaultDisplay() { return display; }
++    @Override public android.view.WindowMetrics getCurrentWindowMetrics() {
++        return new android.view.WindowMetrics(new android.graphics.Rect(0, 0, display.getWidth(), display.getHeight()), new android.view.WindowInsets.Builder().build());
++    }
++    @Override public android.view.WindowMetrics getMaximumWindowMetrics() { return getCurrentWindowMetrics(); }
+     @Override public void removeViewImmediate(View view) {}
+     @Override public void addView(View view, ViewGroup.LayoutParams params) {
+         refract.Runtime.log(5, "WindowManager", "addView(" + view.getClass().getName() + ") ignored");
 diff --git a/native/java/tools/ShimBuilder.java b/native/java/tools/ShimBuilder.java
 index 8407799..5b51f2c 100644
 --- a/native/java/tools/ShimBuilder.java

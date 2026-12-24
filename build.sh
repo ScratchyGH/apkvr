@@ -17,7 +17,7 @@ mkdir -p build/o build/xr
 ls "$OPENXR"/src/loader/*.cpp "$OPENXR"/src/common/*.cpp "$OPENXR"/src/xr_generated_dispatch_table_core.c "$OPENXR"/src/external/jsoncpp/src/lib_json/*.cpp | grep -v android_utilities | while read -r f; do [ -f "build/xr/$(basename "$f").o" ] || echo "$f"; done | xargs -r -P "$(nproc)" -I{} sh -c "$XR -c {} -o build/xr/\$(basename {}).o"
 ls src/*.cpp "$IMGUI"/imgui.cpp "$IMGUI"/imgui_draw.cpp "$IMGUI"/imgui_tables.cpp "$IMGUI"/imgui_widgets.cpp "$IMGUI"/backends/imgui_impl_win32.cpp | grep -v src/audio.cpp | xargs -P "$(nproc)" -I{} sh -c "$CXX $FLAGS -c {} -o build/o/\$(basename {} .cpp).o"
 $CXX -municode -mwindows build/o/*.o build/xr/*.o build/dx11.o build/apkvr.o -o build/app.exe -ld3d11 -ldxgi -ldwmapi -lws2_32 -lwinmm -lshell32 -lole32 -luuid -lgdi32 -luser32 -ladvapi32 -lz -lcfgmgr32 -lpsapi -lwindowscodecs
-: "${REFRACT:?path to an unpacked Refract 1.0.2 win64 release}" "${PARTS:?folder with refract-android.jar, prepare.jar, driver.jar, libopenxr_runtime.so, libvrapiimpl.so, libvulkan.so, gl and samples}"
+: "${REFRACT:?path to an unpacked Refract 1.0.2 win64 release}" "${PARTS:?folder with refract-android.jar, prepare.jar, driver.jar, libopenxr_runtime.so, libvrapiimpl.so, libvulkan.so, libandroid.so, libjnigraphics.so, gl and samples}"
 rm -rf build/pack
 P=build/pack/core
 mkdir -p $P/build-native/java $P/convert $P/runtime $P/licences
@@ -28,7 +28,7 @@ O=$((0x565483))
 printf '\000\341\365\005\000\000\000\000' | dd of=$E bs=1 seek=$O conv=notrunc 2>/dev/null
 cp "$PARTS/refract-android.jar" $P/build-native/java/
 cp "$PARTS/apkvr_audio.dll" $P/build-native/
-cp "$PARTS/libvulkan.so" "$PARTS"/gl/*.so $P/build-native/guest/lib64/
+cp "$PARTS/libvulkan.so" "$PARTS/libandroid.so" "$PARTS/libjnigraphics.so" "$PARTS"/gl/*.so $P/build-native/guest/lib64/
 cp -r "$REFRACT/build-windows-gpu-layer" $P/
 cp -r "$REFRACT/jdk" $P/jdk
 rm -f $P/jdk/lib/ct.sym $P/jdk/lib/jvm.lib $P/jdk/lib/jrt-fs.jar

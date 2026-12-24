@@ -467,6 +467,8 @@ parked=h;
 }
 if(GetForegroundWindow()==h)SetForegroundWindow(window);
 }
+static int way;
+static const char* wayNames[]{"fast","exact","careful"};
 static bool startEngine(bool compatible){
 std::lock_guard<std::mutex> g(engineLock);
 auto set=[](const wchar_t* k,const std::wstring& v){SetEnvironmentVariableW(k,v.empty()?nullptr:v.c_str());};
@@ -474,7 +476,11 @@ fs::path c=core(),app=home()/L"apps"/path8(package),obb=home()/L"obb"/path8(pack
 std::error_code ec;
 fs::create_directories(saves,ec);
 set(L"REFRACT_JAVA_HOME",(c/L"jdk").wstring());
-set(L"REFRACT_CPU",L"digitalis");
+set(L"REFRACT_CPU",way==1?L"dynarmic":L"digitalis");
+set(L"BERBERIS_MODE",way==2?L"lite-translate-or-interpret":L"");
+set(L"BERBERIS_CHAIN",way==2?L"0":L"");
+set(L"BERBERIS_RETPRED",way==2?L"0":L"");
+fprintf(stderr,"engine: %s\n",wayNames[way]);
 int heap=atoi(loadGame(package,L"heap").c_str());
 if(heap<128)heap=hardware.memory>(14ull<<30)?512:hardware.memory>(7ull<<30)?384:256;
 std::wstring java=L"-XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xms16m -Xmx"+std::to_wstring(heap)+L"m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=25 -XX:ReservedCodeCacheSize=64m -Dapkvr.mic="+(setting(L"mic",1)?L"1":L"0");
@@ -530,7 +536,7 @@ if(p==std::string::npos)return "";
 p+=mark.size();
 return s.substr(p,std::min(s.find_first_of("\r\n",p)-p,(size_t)200));
 }
-struct Ending{std::string text;bool fixable=false,memory=false;std::string state;};
+struct Ending{std::string text;bool fixable=false,memory=false;std::string state;bool odd=false;};
 static Ending explain(DWORD code,int64_t seconds){
 std::string log=readLog(logFile(package));
 auto has=[&](const char* s){return log.find(s)!=std::string::npos;};
@@ -551,13 +557,13 @@ if(!shownFrames&&(has("UnknownHostException")||has("Unable to resolve host")))re
 if(std::string need=after(log,"NoClassDefFoundError: ");!need.empty()||!(need=after(log,"ClassNotFoundException: ")).empty())return {label+" needs a part of Android that ApkVR doesn't have yet ("+need+"). Copy report has what's needed to fix it.",false,false,"trouble"};
 if(!shownFrames&&has("cannot locate symbol"))return {label+" needs a system function that ApkVR doesn't have yet ("+after(log,"cannot locate symbol ")+"). Copy report has what's needed to fix it.",false,false,"trouble"};
 if(!shownFrames&&has("last activity closed"))return {label+" closed itself while starting. Some games do that when they need an update, a sign-in or a real Quest. Copy report shows its last steps.",false,false,"trouble"};
-if(!shownFrames&&has("(unmapped)")&&has("/libunity.so+0x")&&!has("I/Unity("))return {label+" stopped itself inside its own engine file, before the game began. That is how games with built-in protection usually react when they aren't on a real Quest. ApkVR doesn't get around that.",false,false,"quest"};
+if(!shownFrames&&has("(unmapped)")&&has("/libunity.so+0x")&&!has("I/Unity("))return {label+" stopped inside its own engine file before the game began, in every way ApkVR can run it. Games with built-in protection do that when they aren't on a real Quest, and ApkVR doesn't get around that. If you think it's a bug, Copy report has the details.",false,false,"quest",true};
 std::string e=after(log,"Fatal signal ");
 if(e.empty())e=after(log,"FATAL EXCEPTION");
 bool link=e.empty();
 if(e.empty())e=after(log,"UnsatisfiedLinkError: ");
-if(!e.empty())return {label+" crashed: "+e,!link};
-return {shownFrames?label+" crashed while it was running. Copy report has the details.":label+" stopped while starting, before it drew a picture. Copy report has the details.",true};
+if(!e.empty())return {label+" crashed: "+e,!link,false,"",!link};
+return {shownFrames?label+" crashed while it was running. Copy report has the details.":label+" stopped while starting, before it drew a picture. Copy report has the details.",true,false,"",true};
 }
 static void remember(){
 saveGame(package,pinned?L"graphics":inHeadset?L"vrlevel":L"level",std::to_string(level));
@@ -695,6 +701,8 @@ if(inHeadset)vrRun(followHeadset,[]{PostMessageW(window,WM_CLOSE,0,0);});
 else std::thread(samplePoses).detach();
 std::thread(servePoses,poses).detach();
 std::thread(serveFrames,frames).detach();
+way=std::clamp(atoi(loadGame(id,L"way").c_str()),0,2);
+if(wchar_t b[8];GetEnvironmentVariableW(L"APKVR_WAY",b,8))way=std::clamp(_wtoi(b),0,2);
 bool compatible=hardware.software||setting(L"compatible",0)||loadGame(id,L"compatible")=="1";
 if(!startEngine(compatible)){report("The engine could not start. Your antivirus may have blocked it.");return 1;}
 fprintf(stderr,"start: window after %d ms, engine after %d ms\n",shownAt,(int)((nowNs()-opened)/1000000));
@@ -711,16 +719,18 @@ for(uint64_t n=0;f&&n<(1500ull<<20)&&!closing;n+=b.size())f.read(b.data(),(std::
 }).detach();
 int64_t revealedAt=0,darkFrom=0;
 int64_t begin=nowNs(),firstShown=0,lastShown=0,lastCheck=0,gap=0;
-int seen=0,retries=0,proving=-1;
+int seen=0,retries=0,proving=-1,tried=1<<way;
+const int firstWay=way;
+std::string wayText;
 bool noticed=false,live=loadGame(id,L"engine").rfind("Unity",0)==0,crowded=false;
 std::string original;
 tuner.refresh=refresh;
 tuner.leap=!live;
 tuner.strict=inHeadset;
 tuner.restart(level);
-auto relaunch=[&](const std::string& why){
-fprintf(stderr,"graphics: %s Restarting with %s\n",why.c_str(),describe(level).c_str());
-status=why+" Trying again with "+std::string(qualities[level].name)+" graphics.";
+auto relaunch=[&](const std::string& why,bool other=false){
+fprintf(stderr,"%s Restarting with %s\n",why.c_str(),other?wayNames[way]:describe(level).c_str());
+status=why+(other?" Trying another way to run it.":" Trying again with "+std::string(qualities[level].name)+" graphics.");
 finish(engine);
 fs::path log=logFile(id),old=log;
 old.replace_extension(L".previous.log");
@@ -767,6 +777,21 @@ DWORD code=0;
 GetExitCodeProcess(engine.running,&code);
 Ending end=explain(code,(nowNs()-begin)/1000000000);
 text=end.text;
+if(!text.empty()&&end.odd&&!shownFrames&&proving<0){
+if(wayText.empty())wayText=text;
+int next=-1;
+for(int n:{1,2,0})if(next<0&&!(tried>>n&1))next=n;
+if(next>=0){
+way=next;
+tried|=1<<way;
+text.clear();
+if(relaunch("The game stopped while starting.",true))continue;
+text="The engine could not start again.";
+break;
+}
+way=firstWay;
+text=wayText;
+}
 if(proving>=0){
 level=proving;
 if(!end.memory)text=original;
@@ -848,6 +873,12 @@ if(level&&!pinned)announce(hardware.software?"No graphics card found, drawing wi
 if(GetForegroundWindow()==window&&!inHeadset)capture(true);
 }
 if(proving>=0&&firstShown&&t-firstShown>20000000000LL){proving=-1;remember();}
+static bool kept;
+if(!kept&&way!=firstWay&&pictureLit&&firstShown&&t-firstShown>10000000000LL){
+kept=true;
+saveGame(id,L"way",std::to_string(way));
+fprintf(stderr,"engine: %s works for this game, kept\n",wayNames[way]);
+}
 bool down=stepDown.exchange(false),up=stepUp.exchange(false);
 if((down||up)&&shownFrames){
 int n=std::clamp(level+(down?1:-1),0,lowest);

@@ -629,8 +629,10 @@ text(small,{x,y+S(21)},musty,note.empty()?g.played?"Played on this PC":"Not play
 weigh();
 y+=S(52);
 struct Line{const char *name,*hint;int act;};
-static const Line lines[]{{"Copy report","What to send when a game doesn't work",0},{"Open log","Everything the game wrote last time",1},{"Add .obb file","For games that keep their data in a second file",6},{"Keys for this game","Change keyboard and gamepad buttons",2},{"Back up save","Puts your progress in one file",3},{"Restore save","Brings a backed up save back",4},{"Pictures and clips","F8 and F9 make them while you play",5}};
+static const Line lines[]{{"Copy report","What to send when a game doesn't work",0},{"Open log","Everything the game wrote last time",1},{"Add .obb file","For games that keep their data in a second file",6},{"Keys for this game","Change keyboard and gamepad buttons",2},{"How it runs","",7},{"Back up save","Puts your progress in one file",3},{"Restore save","Brings a backed up save back",4},{"Pictures and clips","F8 and F9 make them while you play",5}};
 float row=S(44);
+static const char* ways[]{"Fast. Changes by itself if the game won't start","Exact. Closest to a real Quest, a bit slower","Careful. Slowest, for games that crash"};
+int way=std::clamp(atoi(loadGame(g.package,L"way").c_str()),0,2);
 for(auto& r:lines){
 bool over;
 if(hit(r.name,{x-S(6),y},{inner+S(12),row},over,(r.act!=3&&r.act!=4&&r.act!=6)||(!mine&&!busy))){
@@ -645,6 +647,7 @@ break;
 }
 case 6:saving=g.package;PostMessageW(window,WM_APP+9,0,0);break;
 case 2:keysFor=g.package;page=controlsPage;break;
+case 7:saveGame(g.package,L"way",std::to_string((std::clamp(atoi(loadGame(g.package,L"way").c_str()),0,2)+1)%3));break;
 case 3:case 4:saving=g.package;PostMessageW(window,r.act==3?WM_APP+5:WM_APP+6,0,0);break;
 case 5:{
 PWSTR p=nullptr;
@@ -661,7 +664,7 @@ if(fs::exists(dir,ec))ShellExecuteW(window,L"open",dir.c_str(),nullptr,nullptr,S
 float warm=Motion::glide(std::string("more ")+r.name,over?1:0,14);
 if(warm>.01f)ImGui::GetWindowDrawList()->AddRectFilled({x-S(6),y},{x+inner+S(6),y+row-S(3)},ink(white,.07f*warm),S(13));
 text(body,{x+S(8),y+S(4)},blend(white,white,1),r.name);
-text(small,{x+S(8),y+S(23)},blend(silver,musty,warm),fit(small,r.hint,inner-S(16)));
+text(small,{x+S(8),y+S(23)},blend(silver,musty,warm),fit(small,r.act==7?ways[way]:r.hint,inner-S(16)));
 y+=row;
 }
 fade=old;
