@@ -4,6 +4,11 @@
 #include <vector>
 enum class Link{none,tool,off,driver,locked,joining,reading,ready};
 enum class Grab{waiting,busy,added,removed,flat,paid,unpriced,full,failed};
+enum class Proof{owned,other,absent,unset};
+Proof headsetProof(const std::string& package,std::string* serial=nullptr);
+bool headsetThere(const std::string& serial);
+bool headsetKnows(const std::string& package);
+bool headsetUnread();
 struct HeadsetGame{
 std::string package,name,note;
 std::vector<std::pair<std::string,long long>> files;

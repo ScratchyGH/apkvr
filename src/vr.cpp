@@ -24,7 +24,7 @@ static ComPtr<ID3D11DeviceContext> context;
 static ComPtr<ID3D11Query> done;
 static std::atomic<bool> active{false},ending{false},running{false},revealed{false};
 static std::thread worker;
-static bool wantOrigin=true;
+static std::atomic<bool> wantOrigin{true};
 struct Chain{
 XrSwapchain chain=XR_NULL_HANDLE;
 std::vector<XrSwapchainImageD3D11KHR> images;
@@ -46,6 +46,8 @@ static std::map<uint64_t,Pair> pairs;
 static std::mutex cardDoor;
 static std::vector<uint32_t> cardPixels;
 static bool cardFresh;
+static std::atomic<bool> panelOn{false};
+static std::string cardText;
 static constexpr int cardWide=1024,cardHigh=640;
 static std::string trouble(const char* what,XrResult r){
 char name[XR_MAX_RESULT_STRING_SIZE]{};
@@ -392,13 +394,13 @@ v.duration=duration;
 v.frequency=XR_FREQUENCY_UNSPECIFIED;
 xrApplyHapticFeedback(session,&i,(XrHapticBaseHeader*)&v);
 }
+static void hand(std::vector<uint32_t>& p);
 void vrCard(const std::string& title,const std::string& text,const std::wstring& icon){
 if(!active)return;
-static std::string last;
 static Pixels art;
 static bool tried;
-if(last==title+text)return;
-last=title+text;
+if(cardText==title+text)return;
+cardText=title+text;
 if(!tried){tried=true;if(!icon.empty())art=readPicture(icon);}
 BITMAPINFO b{};
 b.bmiHeader={sizeof(BITMAPINFOHEADER),cardWide,-cardHigh,1,32,BI_RGB,0,0,0,0,0};
@@ -435,6 +437,9 @@ uint32_t& o=p[(size_t)(top+y)*cardWide+left+x];
 auto blend=[&](int c,int k){return (uint32_t)((c*s[3]+(int)(o>>k&255)*(255-s[3]))/255)<<k;};
 o=blend(s[0],16)|blend(s[1],8)|blend(s[2],0);
 }
+hand(p);
+}
+static void hand(std::vector<uint32_t>& p){
 for(int y=0;y<cardHigh;y++)for(int x=0;x<cardWide;x++){
 float dx=std::max({44.0f-x,x-(cardWide-45.0f),0.0f}),dy=std::max({44.0f-y,y-(cardHigh-45.0f),0.0f}),a=std::clamp(44.5f-std::hypot(dx,dy),0.0f,1.0f);
 uint32_t& o=p[(size_t)y*cardWide+x];
@@ -445,6 +450,54 @@ o=c|(uint32_t)(a*255)<<24;
 std::lock_guard<std::mutex> g(cardDoor);
 cardPixels=std::move(p);
 cardFresh=true;
+}
+void vrRecentre(){wantOrigin=true;}
+void vrPanel(bool on){panelOn=on;}
+void vrMenuCard(const std::string& title,const std::string& status,const std::vector<std::string>& rows,int chosen){
+if(!active)return;
+std::string key="menu\n"+title+"\n"+status+"\n"+std::to_string(chosen);
+for(auto& r:rows)key+="\n"+r;
+if(cardText==key)return;
+cardText=key;
+BITMAPINFO b{};
+b.bmiHeader={sizeof(BITMAPINFOHEADER),cardWide,-cardHigh,1,32,BI_RGB,0,0,0,0,0};
+void* raw=nullptr;
+HDC dc=CreateCompatibleDC(nullptr);
+HBITMAP map=CreateDIBSection(dc,&b,DIB_RGB_COLORS,&raw,nullptr,0);
+if(!map){DeleteDC(dc);return;}
+HGDIOBJ before=SelectObject(dc,map);
+auto fill=[&](RECT r,COLORREF c){HBRUSH h=CreateSolidBrush(c);FillRect(dc,&r,h);DeleteObject(h);};
+fill({0,0,cardWide,cardHigh},RGB(26,26,29));
+SetBkMode(dc,TRANSPARENT);
+auto say=[&](const std::string& s,RECT r,int high,int weight,COLORREF c,UINT how){
+HFONT f=CreateFontW(-high,0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+HGDIOBJ old=SelectObject(dc,f);
+SetTextColor(dc,c);
+DrawTextW(dc,wide(s).c_str(),-1,&r,how|DT_END_ELLIPSIS|DT_NOPREFIX);
+SelectObject(dc,old);
+DeleteObject(f);
+};
+say(title,{56,34,cardWide-56,90},46,FW_SEMIBOLD,RGB(233,232,226),DT_CENTER|DT_SINGLELINE);
+say(status,{56,96,cardWide-56,rows.empty()?520:132},28,FW_NORMAL,RGB(176,175,168),DT_CENTER|(rows.empty()?DT_WORDBREAK:DT_SINGLELINE));
+int step=rows.empty()?0:std::min(64,460/(int)rows.size());
+for(int i=0;i<(int)rows.size();i++){
+int y=152+i*step;
+if(i==chosen){
+HBRUSH h=CreateSolidBrush(RGB(233,232,226));
+HGDIOBJ o=SelectObject(dc,h),pen=SelectObject(dc,GetStockObject(NULL_PEN));
+RoundRect(dc,150,y,cardWide-150,y+step-6,30,30);
+SelectObject(dc,pen);
+SelectObject(dc,o);
+DeleteObject(h);
+}
+say(rows[i],{170,y,cardWide-170,y+step-6},30,FW_SEMIBOLD,i==chosen?RGB(17,17,19):RGB(233,232,226),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+}
+GdiFlush();
+std::vector<uint32_t> p((uint32_t*)raw,(uint32_t*)raw+cardWide*cardHigh);
+SelectObject(dc,before);
+DeleteObject(map);
+DeleteDC(dc);
+hand(p);
 }
 static float readFloat(XrAction a,int i){
 XrActionStateGetInfo g{XR_TYPE_ACTION_STATE_GET_INFO};
@@ -527,7 +580,7 @@ l.eyeVisibility=eyeOf(q.eye);
 l.subImage={c,area,slice};
 l.pose=poseOf(q.pose);
 l.size={q.width,q.height};
-if(quads.size()<15)quads.push_back(l);
+if(quads.size()<16)quads.push_back(l);
 };
 if(f.shouldRender&&revealed){
 std::lock_guard<std::mutex> g(door);
@@ -551,7 +604,16 @@ for(auto& q:held.panels)panel(q.quad,eyesChain.chain,{{(int)q.x,(int)q.y},{(int)
 }
 }
 }
-if(f.shouldRender&&!revealed&&fitChain(cardChain,cardWide,cardHigh,1,true)){
+static bool wasPanel;
+static Pose anchor;
+bool panel2=panelOn;
+if(panel2&&!wasPanel&&(state.headFlags&3)==3){
+Vec look=rotate(state.head.q,{0,0,-1});
+anchor={turn(std::atan2(-look.x,-look.z)),state.head.p};
+wasPanel=true;
+}
+if(!panel2)wasPanel=false;
+if(f.shouldRender&&(!revealed||panel2)&&fitChain(cardChain,cardWide,cardHigh,1,true)){
 std::lock_guard<std::mutex> g(cardDoor);
 bool have=!cardPixels.empty();
 if(have&&cardFresh){
@@ -559,14 +621,16 @@ cardFresh=false;
 fill(cardChain,[&](ID3D11Texture2D* to){context->UpdateSubresource(to,0,nullptr,cardPixels.data(),cardWide*4,0);});
 }
 if(have){
-Vec ahead=rotate(state.origin.q,{0,0,-1.8f});
+Pose from=panel2&&wasPanel?anchor:state.origin;
+Vec ahead=rotate(from.q,{0,0,panel2?-1.3f:-1.8f});
 QuadInfo q{};
-XrPosef p=poseOf(Pose{state.origin.q,state.origin.p+ahead});
+XrPosef p=poseOf(Pose{from.q,from.p+ahead});
 float place[7]{p.position.x,p.position.y,p.position.z,p.orientation.x,p.orientation.y,p.orientation.z,p.orientation.w};
 memcpy(q.pose,place,sizeof(place));
-q.width=1.3f;
+q.width=panel2?1.0f:1.3f;
 q.height=q.width*cardHigh/cardWide;
 q.flags=2;
+if(quads.size()>14)quads.resize(14);
 panel(q,cardChain.chain,{{0,0},{cardWide,cardHigh}},0);
 }
 }

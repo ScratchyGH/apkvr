@@ -19,6 +19,7 @@ void drawGlass(ImDrawList* d,ImVec2 a,ImVec2 b,const Look& look);
 void drawScenery(ImDrawList* d,ImVec2 size,const Scenery& s);
 void drawLoading(ImDrawList* d,ImVec2 size,const Loading& l);
 void drawLogo(ImDrawList* d,ImVec2 p,float size,ImU32 colour);
+void drawNewsFrame(ImDrawList* d,int frame,ImVec2 centre,float half,float alpha);
 struct Icon{ID3D11ShaderResourceView* view=nullptr;float round=.17f;bool loose=false;};
 struct Pixels{int side=0;float round=.17f;bool loose=false;std::vector<unsigned char> data;};
 Pixels readPicture(const std::wstring& file);

@@ -132,7 +132,7 @@ CloseHandle(f);
 if(trouble.empty()&&have!=size)trouble="A file arrived incomplete.";
 return trouble;
 }
-struct Plug{bool there=false,door=false,broken=false;};
+struct Plug{bool there=false,door=false,broken=false,meta=false;};
 static Plug plugged(){
 Plug p;
 ULONG n=0,flags=CM_GETIDLIST_FILTER_ENUMERATOR|CM_GETIDLIST_FILTER_PRESENT;
@@ -143,6 +143,7 @@ for(const wchar_t* id=all.c_str();*id;id+=wcslen(id)+1){
 std::wstring s=id;
 if(s.find(L"VID_2833")==std::wstring::npos&&s.find(L"VID_2D40")==std::wstring::npos)continue;
 p.there=true;
+if(s.find(L"VID_2833")!=std::wstring::npos)p.meta=true;
 DEVINST d;
 wchar_t kinds[1024]{};
 ULONG size=sizeof(kinds)-4,state=0,problem=0;
@@ -167,6 +168,104 @@ p=e+1;
 return r;
 }
 static bool clean(const std::string& package){return !package.empty()&&package.size()<200&&package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")==std::string::npos&&package.find('.')!=std::string::npos&&package[0]!='.';}
+static std::vector<std::string> usbHeadsets(){
+std::vector<std::string> out;
+std::string devices;
+{
+Wire w;
+if(w.open()&&w.ask("host:devices"))devices=w.block();
+}
+for(auto& l:lines(devices)){
+size_t t=l.find('\t');
+if(t==std::string::npos||l.substr(t+1)!="device")continue;
+std::string id=l.substr(0,t);
+if(id.starts_with("emulator-")||id.find(':')!=std::string::npos)continue;
+out.push_back(id);
+}
+return out;
+}
+static bool online(){
+static std::once_flag once;
+std::call_once(once,[]{WSADATA w;WSAStartup(MAKEWORD(2,2),&w);});
+static std::mutex starting;
+std::lock_guard<std::mutex> g(starting);
+return serve();
+}
+bool headsetThere(const std::string& serial){
+if(!plugged().there||!online())return false;
+for(auto& id:usbHeadsets())if(id==serial)return true;
+return false;
+}
+static std::mutex noted;
+static fs::path ownedFile(){return home()/L"owned.txt";}
+bool headsetKnows(const std::string& package){
+std::lock_guard<std::mutex> g(noted);
+std::ifstream in(ownedFile(),std::ios::binary);
+for(std::string p;in>>p;)if(p==package)return true;
+return false;
+}
+static void remember(const std::string& package){
+if(headsetKnows(package))return;
+std::lock_guard<std::mutex> g(noted);
+std::ofstream out(ownedFile(),std::ios::binary|std::ios::app);
+out<<package<<"\n";
+}
+static bool metaMade(const std::string& id){
+std::string maker;
+if(!run(id,"getprop ro.product.manufacturer",maker))return false;
+auto m=lines(maker);
+return !m.empty()&&(!lstrcmpiA(m[0].c_str(),"Oculus")||!lstrcmpiA(m[0].c_str(),"Meta"));
+}
+static bool fromStore(const std::string& id,const std::string& package){
+std::string out;
+if(!run(id,"pm path "+package+"; dumpsys package "+package,out))return false;
+bool there=false,listed=false,installer=false,caller=false;
+for(auto& l:lines(out)){
+if(l.starts_with("package:"))there=true;
+if(l.find("Package ["+package+"]")!=std::string::npos)listed=true;
+for(size_t a=l.find_first_not_of(' ');a<l.size();){
+size_t e=std::min(l.find(' ',a),l.size());
+std::string word=l.substr(a,e-a);
+if(word=="installerPackageName=com.oculus.ocms")installer=true;
+if(word=="initiatingPackageName=com.oculus.ocms")caller=true;
+a=l.find_first_not_of(' ',e);
+}
+}
+if(!there||!listed||!installer||!caller)return false;
+remember(package);
+return true;
+}
+static void learn(const std::string& id){
+std::string out;
+if(!metaMade(id)||!run(id,"pm list packages -3 -i",out))return;
+for(auto& l:lines(out)){
+size_t e=l.find(' ');
+if(!l.starts_with("package:")||e==std::string::npos||l.find("installer=com.oculus.ocms",e)==std::string::npos)continue;
+std::string package=l.substr(8,e-8);
+if(clean(package)&&!headsetKnows(package))fromStore(id,package);
+}
+}
+Proof headsetProof(const std::string& package,std::string* serial){
+if(!clean(package))return Proof::other;
+if(!usbToolReady())return Proof::unset;
+if(!plugged().there||!online())return Proof::absent;
+Proof result=Proof::absent;
+for(auto& id:usbHeadsets()){
+if(!metaMade(id))continue;
+result=Proof::other;
+if(fromStore(id,package)){
+if(serial)*serial=id;
+return Proof::owned;
+}
+}
+return result;
+}
+bool headsetUnread(){
+if(!plugged().meta)return false;
+if(!usbToolReady()||!online())return true;
+for(auto& id:usbHeadsets())if(metaMade(id))return false;
+return true;
+}
 static std::string guess(const std::string& package){
 std::string s=package.substr(package.rfind('.')+1);
 if(!s.empty())s[0]=(char)toupper((unsigned char)s[0]);
@@ -241,6 +340,11 @@ std::string cost,name;
 bool known;
 bool paid=gamePaid(g.package,cost,name,known);
 if(!name.empty())g.name=name;
+if(paid&&headsetProof(g.package)==Proof::owned){
+paid=false;
+g.note="locked to your Quest";
+if(g.state==Grab::paid)g.state=Grab::waiting;
+}
 if(paid){g.state=Grab::paid;g.note=cost;}
 else if(!known&&g.state==Grab::waiting)g.state=Grab::unpriced;
 else if(known&&g.state==Grab::unpriced)g.state=Grab::waiting;
@@ -364,7 +468,7 @@ if(l!=Link::ready&&l!=Link::reading){h.games.clear();h.serial.clear();}
 static bool look(){
 Plug plug=plugged();
 if(!plug.there&&!tabOpen){link(Link::none);return false;}
-if(!serve()){link(usbToolReady()?plug.there?Link::joining:Link::none:Link::tool,"",plug.there?"plugged":"");return plug.there;}
+if(!online()){link(usbToolReady()?plug.there?Link::joining:Link::none:Link::tool,"",plug.there?"plugged":"");return plug.there;}
 std::string devices,serial,out;
 bool locked=false,joining=false;
 {
@@ -400,6 +504,7 @@ Headset now=headset();
 if(now.link==Link::reading||listed!=serial||GetTickCount64()-when>20000){
 std::vector<HeadsetGame> fresh;
 if(!list(serial,fresh)){link(Link::joining);return true;}
+learn(serial);
 auto before=grabbed();
 for(auto& g:fresh){
 for(auto& old:now.games)if(old.package==g.package&&old.code==g.code){g.name=old.name;g.note=old.note;g.state=old.state;}

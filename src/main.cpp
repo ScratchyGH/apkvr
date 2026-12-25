@@ -1,3 +1,4 @@
+#include "news.h"
 #include "engine.h"
 #include "tune.h"
 #include "store.h"
@@ -355,6 +356,7 @@ wake();
 }).detach();
 }
 static std::map<std::string,Pixels> decoded;
+static bool glassAway;
 static void nap(bool on){
 napping=on;
 if(on){
@@ -362,6 +364,8 @@ std::lock_guard<std::recursive_mutex> g(lock);
 for(auto& [k,v]:icons)if(v.view)v.view->Release();
 icons.clear();
 decoded.clear();
+stopGlass();
+glassAway=true;
 context->ClearState();
 context->Flush();
 IDXGIDevice3* x=nullptr;
@@ -442,7 +446,7 @@ return std::any_of(covers.begin(),covers.end(),[&](auto& c){return m.x>=c.x&&m.y
 static bool hit(const std::string& name,ImVec2 p,ImVec2 size,bool& over,bool enabled=true){
 auto& io=ImGui::GetIO();
 std::string id=(layer?"over ":"page ")+name;
-over=enabled&&fade>.6f&&ImGui::IsMousePosValid()&&io.MousePos.x>=p.x&&io.MousePos.y>=p.y&&io.MousePos.x<p.x+size.x&&io.MousePos.y<p.y+size.y&&(layer||!covered())&&(pressed.empty()||pressed==id);
+over=enabled&&!newsShowing()&&fade>.6f&&ImGui::IsMousePosValid()&&io.MousePos.x>=p.x&&io.MousePos.y>=p.y&&io.MousePos.x<p.x+size.x&&io.MousePos.y<p.y+size.y&&(layer||!covered())&&(pressed.empty()||pressed==id);
 if(over)ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 if(over&&ImGui::IsMouseClicked(0))pressed=id;
 return over&&ImGui::IsMouseReleased(0)&&pressed==id;
@@ -506,6 +510,31 @@ l.body=0;
 l.shadow=0;
 l.shine=.95f*edge;
 slab(p,e,l);
+if(g.locked||g.favourite){
+float r=side*.085f;
+auto mark=[&](float cx,bool chip){
+float cy=p.y+side*.15f;
+d->AddCircleFilled({cx,cy},r*1.45f,ink(black,.82f),24);
+ImU32 c=ink(white);
+if(chip){
+float h=r*.5f;
+d->AddRect({cx-h,cy-h},{cx+h,cy+h},c,h*.3f,0,std::max(1.0f,r*.16f));
+for(int i=-1;i<=1;i+=2){
+float o=i*h*.45f;
+d->AddLine({cx+o,cy-h},{cx+o,cy-h*1.7f},c,1);
+d->AddLine({cx+o,cy+h},{cx+o,cy+h*1.7f},c,1);
+d->AddLine({cx-h,cy+o},{cx-h*1.7f,cy+o},c,1);
+d->AddLine({cx+h,cy+o},{cx+h*1.7f,cy+o},c,1);
+}
+}else{
+ImVec2 v[10];
+for(int i=0;i<10;i++){float t=-1.5708f+i*.62832f,q=i&1?r*.4f:r*.9f;v[i]={cx+std::cos(t)*q,cy+std::sin(t)*q};}
+d->AddConcavePolyFilled(v,10,c);
+}
+};
+if(g.favourite)mark(p.x+side*.15f,false);
+if(g.locked)mark(p.x+side*.85f,true);
+}
 }
 static void drops(ImVec2 c,float r,ImU32 colour){
 auto* d=ImGui::GetWindowDrawList();
@@ -538,12 +567,24 @@ if(!g.engine.empty())facts+=(facts.empty()?"":"  ")+g.engine;
 facts+=(facts.empty()?"":"  ")+size(g.bytes);
 text(small,{x+S(88)+slide,y+S(38)},musty,fit(small,facts,inner-S(88)));
 if(!g.offered){
-ImVec2 z=measure(small,"Save APK"),q{x+S(88)+slide,y+S(57)};
+const char* star=g.favourite?"Unfavourite":"Favourite";
+ImVec2 z=measure(small,g.locked?"Quest locked":"Save APK"),q{x+S(88)+slide,y+S(57)};
+{
+ImVec2 fz=measure(small,star),fq{q.x+z.x+S(16),q.y};
+bool over;
+if(hit("favourite",{fq.x-S(4),fq.y-S(2)},{fz.x+S(8),fz.y+S(4)},over)){saveGame(g.package,L"favourite",g.favourite?"":"1");reload=true;}
+ImU32 c=blend(musty,white,Motion::glide("favourite",over?1:0));
+text(small,fq,c,star);
+ImGui::GetWindowDrawList()->AddLine({fq.x,fq.y+fz.y},{fq.x+fz.x,fq.y+fz.y},ink(c,.45f));
+}
+if(g.locked)text(small,q,white,"Quest locked");
+else{
 bool over;
 if(hit("save apk",{q.x-S(4),q.y-S(2)},{z.x+S(8),z.y+S(4)},over,!busy)){saving=g.package;PostMessageW(window,WM_APP+4,0,0);}
 ImU32 c=blend(musty,white,Motion::glide("save apk",over?1:0));
 text(small,q,c,"Save APK");
 ImGui::GetWindowDrawList()->AddLine({q.x,q.y+z.y},{q.x+z.x,q.y+z.y},ink(c,.45f));
+}
 }
 fade=old;
 y+=S(92);
@@ -625,6 +666,7 @@ static const char* says[]{"","Works on this PC","Had problems on this PC","Needs
 int kind=g.state=="works"?1:g.state=="trouble"?2:g.state=="quest"?3:0;
 std::string note=says[kind];
 if(usage.count(g.package))note+=(note.empty()?"Takes up ":". Takes up ")+size(usage[g.package]);
+if(g.hours>=60)note+=(note.empty()?"Played ":". Played ")+(g.hours>=3600?std::to_string(g.hours/3600)+" h ":std::string())+std::to_string(g.hours/60%60)+" min";
 text(small,{x,y+S(21)},musty,note.empty()?g.played?"Played on this PC":"Not played yet":note,inner);
 weigh();
 y+=S(52);
@@ -725,7 +767,7 @@ float half=(inner-S(10))/2,third=(inner-S(16))/3;
 if(bottom<y+S(4))bottom=y+S(4);
 if(removing==g.package){
 fs::path root=cloudRoot();
-if(button((root.empty()?std::string("Delete, keep a copy online"):"Delete, keep it in "+cloudName(root)).c_str(),{x,bottom-S(46)},{inner,S(36)},0,!busy)){
+if(!g.locked&&button((root.empty()?std::string("Delete, keep a copy online"):"Delete, keep it in "+cloudName(root)).c_str(),{x,bottom-S(46)},{inner,S(36)},0,!busy)){
 removing.clear();
 keeping=g.package;
 PostMessageW(window,WM_APP+8,0,0);
@@ -863,6 +905,7 @@ for(std::wstring q;words>>q;)if(name.find(q)==std::wstring::npos)return false;
 return true;
 }
 static void seek(){
+if(newsShowing())return;
 auto& io=ImGui::GetIO();
 std::string was=query;
 if(!io.KeyCtrl&&!io.KeyAlt)for(ImWchar c:io.InputQueueCharacters)if((c>32&&c!=127)||(c==32&&!query.empty()))if(query.size()<40)query+=narrow(std::wstring(1,(wchar_t)c));
@@ -1264,7 +1307,7 @@ at=rule(x,at,in,"1.  Turn on developer mode. In the Meta Horizon app on your pho
 at=rule(x,at,in,"2.  Connect the headset to this PC and put it on. Choose Always allow from this computer.");
 at=rule(x,at,in,"3.  ApkVR copies its games into the folder "+directLabel+". From there you can play them or save their .apk.");
 at+=S(4);
-text(small,{x,at},silver,"Games that cost money on the Meta store stay on the headset. They are not copied and give no strike.",in);
+text(small,{x,at},silver,"Paid games this headset bought come over too and only run while it is plugged in. Others stay put, with no strike.",in);
 return;
 }
 y=list+S(15);
@@ -1288,7 +1331,7 @@ case Grab::busy:note=g.done>=g.bytes?g.note:g.note+", "+size(g.done)+" of "+size
 case Grab::added:note+=g.note.empty()?", in your library":", in your library, "+g.note;break;
 case Grab::removed:note+=", you removed it from the library";call="Copy";break;
 case Grab::flat:note+=", not a VR app";call="Copy";break;
-case Grab::paid:note="Costs "+g.note+" on the Meta store, so it stays on the headset";break;
+case Grab::paid:note="Costs "+g.note+" and this headset did not buy it, so it stays";break;
 case Grab::unpriced:note="Its price can't be checked right now. Is this PC online?";break;
 case Grab::full:note="Needs "+size(g.bytes*3/2+(2LL<<30))+" of free space on the drive of the games folder";call="Try again";break;
 case Grab::failed:note=g.note;call="Try again";break;
@@ -1397,7 +1440,7 @@ if(n>0&&(g||id=="/engine"))heavy.push_back({n,g?g->name:"Engine and Android file
 }
 std::sort(heavy.rbegin(),heavy.rend());
 float line0=S(26),store=S(92)+line0*std::max<size_t>(1,heavy.size());
-float step=S(66),tall=S(140)+store+S(14);
+float step=S(66),tall=S(190)+store+S(14);
 for(auto& g:groups())tall+=S(76)+step*g.rows.size();
 Page view("settings",p,w,h,top+tall);
 float x=view.o.x+S(24),y=view.o.y+top-S(6),e=view.o.x+w-S(24),in=e-x-S(52);
@@ -1447,11 +1490,13 @@ y+=S(40);
 y+=S(4);
 if(button("Open games folder",{x,y},{S(180),S(38)}))ShellExecuteW(window,L"open",home().c_str(),nullptr,nullptr,SW_SHOWNORMAL);
 if(button("Reset settings",{x+S(192),y},{S(150),S(38)}))resetSettings();
+if(button("What's new",{x,y+S(48)},{S(180),S(38)}))startNews();
 if(button(update.version.empty()?"Check for updates":("Update to "+update.version+"##bottom").c_str(),{x+S(354),y},{S(176),S(38)},update.version.empty()?0:1,!working)){if(update.version.empty())seekUpdate(true);else takeUpdate();}
 text(small,{x+S(546),y+S(3)},musty,"Changes reach a game the next time you press Play");
 static const std::string own="This is ApkVR "+ownVersion();
 text(small,{x+S(546),y+S(20)},silver,own);
 y+=S(56);
+y+=S(48);
 const char* credit="Based on Refract: https://github.com/MIXIDtheSilly/Refract";
 ImVec2 z=measure(small,credit);
 bool over;
@@ -1505,7 +1550,7 @@ ImGui::SetNextWindowPos({0,0});
 ImGui::SetNextWindowSize(io.DisplaySize);
 ImGui::Begin("root",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoBringToFrontOnFocus|ImGuiWindowFlags_NoScrollWithMouse|ImGuiWindowFlags_NoBackground);
 std::lock_guard<std::recursive_mutex> g(lock);
-if(!naming.empty()){if(page&&naming!="@player")naming.clear();else type();}
+if(!naming.empty()){if(page&&naming!="@player")naming.clear();else if(!newsShowing())type();}
 if(naming=="@player"&&!metaAsked){finishName();naming.clear();}
 float W=io.DisplaySize.x,H=io.DisplaySize.y,M=S(16),intro=Motion::glide("intro",1,16,.55f),top=S(98);
 if(io.MouseDelta.x||io.MouseDelta.y||io.MouseWheel||ImGui::IsAnyMouseDown())lastInput=ImGui::GetTime();
@@ -1728,6 +1773,10 @@ ImGui::EndChild();
 ImGui::End();
 fade=1;
 layer=false;
+if(newsShowing()){
+drawNews(dpi,title,body,{M+S(18),M+S(15)},S(27));
+Motion::moving=true;
+}
 if(!ImGui::IsMouseDown(0))pressed.clear();
 if(Motion::moving)busyFrames=std::max(busyFrames,2);
 if(ask||drop)PostMessageW(window,WM_APP+1,0,0);
@@ -1766,6 +1815,7 @@ return (int)((v(n)-v(a))/10000);
 static void render(){
 if(resizeW){resize();resizeW=resizeH=0;}
 if(!target)return;
+if(glassAway){glassAway=false;startGlass(device,context);}
 ImGui_ImplDX11_NewFrame();
 ImGui_ImplWin32_NewFrame();
 ImGui::NewFrame();
@@ -1858,6 +1908,8 @@ RECT work;
 SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
 dpi=std::min(dpi,(work.bottom-work.top-40)/760.0f);
 int w=(int)S(1260),h=(int)S(740);
+std::error_code seenBefore;
+bool used=fs::exists(home()/L"logs"/L"start.txt",seenBefore);
 std::thread graphics([]{
 D3D_FEATURE_LEVEL want[]{D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_0},got;
 for(auto t:{D3D_DRIVER_TYPE_HARDWARE,D3D_DRIVER_TYPE_WARP})if(SUCCEEDED(D3D11CreateDevice(nullptr,t,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_SINGLETHREADED,want,2,D3D11_SDK_VERSION,&device,&got,&context)))break;
@@ -1925,6 +1977,11 @@ GetClientRect(window,&r);
 resizeW=r.right;
 resizeH=r.bottom;
 render();
+if(!shut&&setting(L"news",0)<200){
+std::error_code ec;
+if(used&&!files.size())startNews();
+else if(!used)saveSetting(L"news",200);
+}
 {std::ofstream f(home()/L"logs"/L"start.txt");f<<"window "<<seen<<", fonts "<<fontsAt<<", graphics card "<<cardAt<<", glass "<<glassAt<<", first picture "<<sinceStart()<<" ms after opening\n";}
 if(elevated())say("ApkVR is running as administrator, so Windows blocks dropping files on it. Use Add APK, or reopen it normally.",false);
 if(!files.empty()&&!shut)add(files,true);

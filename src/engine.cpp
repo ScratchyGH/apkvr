@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "headset.h"
 #include "store.h"
 #include "care.h"
 #include <atomic>
@@ -454,6 +455,9 @@ g.group=groupOf(g.package);
 g.account=fs::exists(g.folder/L"lib"/L"arm64"/L"libovrplatformloader.so",e2);
 g.old=fs::exists(g.folder/L"lib"/L"arm64"/L"libarm32.so",e2);
 g.state=loadGame(g.package,L"state");
+g.locked=loadGame(g.package,L"store")=="headset";
+g.hours=strtoll(loadGame(g.package,L"seconds").c_str(),nullptr,10);
+g.favourite=loadGame(g.package,L"favourite")=="1";
 g.lacksObb=loadGame(g.package,L"obb")=="1"&&!hasObb(g.package);
 out.push_back(std::move(g));
 }
@@ -491,7 +495,7 @@ g.group=groupOf(s.package);
 g.icon=sampleIcon(s);
 out.push_back(std::move(g));
 }
-std::sort(out.begin(),out.end(),[](const Game& a,const Game& b){return a.played!=b.played?a.played>b.played:lstrcmpiW(wide(a.name).c_str(),wide(b.name).c_str())<0;});
+std::sort(out.begin(),out.end(),[](const Game& a,const Game& b){return a.favourite!=b.favourite?a.favourite:a.played!=b.played?a.played>b.played:lstrcmpiW(wide(a.name).c_str(),wide(b.name).c_str())<0;});
 return out;
 }
 static std::string low(std::string s){
@@ -797,7 +801,10 @@ if(isSample(package)||!loadGame(package,L"store").empty())return true;
 Price p=storePrice(package,price);
 if(p==Price::free)saveGame(package,L"store","free");
 if(p==Price::absent)saveGame(package,L"store","absent");
-return p!=Price::paid;
+if(p!=Price::paid)return true;
+if(headsetProof(package)!=Proof::owned&&!headsetKnows(package))return false;
+saveGame(package,L"store","headset");
+return true;
 }
 bool gamePaid(const std::string& package,std::string& price,std::string& name,bool& known){
 known=true;
@@ -961,7 +968,7 @@ std::string games;
 if(banned())return "";
 for(auto& g:library()){
 std::string price;
-if(g.offered||allowed(g.package,price))continue;
+if(g.offered||allowed(g.package,price)||headsetUnread())continue;
 removeGame(g);
 games+=(games.empty()?"":",")+g.package;
 paid.push_back(g.name+" costs "+price+" on the Meta store, so ApkVR removed it.");
@@ -1066,6 +1073,7 @@ for(auto& a:mains)try{
 tell("Checking the Meta store",0);
 std::string price;
 if(!ids[a].empty()&&!allowed(ids[a],price)){
+if(headsetUnread())throw std::runtime_error("It costs "+price+" on the Meta store and ApkVR cannot read your Quest yet. Allow USB debugging in the headset (open DirectLoad once if you never have), then add it again. No strike.");
 games+=(games.empty()?"":",")+ids[a];
 paid.push_back(utf8(a.filename())+" costs "+price+" on the Meta store, so ApkVR did not keep it.");
 for(auto& g:library())if(g.package==ids[a]&&!g.offered)removeGame(g);
@@ -1093,8 +1101,15 @@ Outcome play(const Game& g,const std::function<void()>& shown,bool headset){
 if(banned())return {true,blocked};
 if(!ready())return {true,"Set up the Android files first."};
 if(std::string price;!allowed(g.package,price)){
+if(headsetUnread())return {true,"ApkVR cannot read your Quest yet. Allow USB debugging in the headset (open DirectLoad once if you never have), then press play again."};
 removeGame(g);
-return {true,warn({g.name+" costs "+price+" on the Meta store, so ApkVR removed it."},g.package)};
+return {true,warn({g.name+" costs "+price+" on the Meta store, and no plugged in Quest owns it, so ApkVR removed it."},g.package)};
+}
+if(loadGame(g.package,L"store")=="headset")switch(headsetProof(g.package)){
+case Proof::owned:break;
+case Proof::unset:return {true,g.name+" is locked to your Quest. Open DirectLoad once to set up USB, then plug the Quest in."};
+case Proof::absent:return {true,g.name+" is locked to your Quest. Plug in the headset that bought it, allow USB debugging, then press play."};
+case Proof::other:return {true,"The connected Quest doesn't have "+g.name+" from the Meta store. Plug in the one that bought it."};
 }
 unpackCore([](const std::string&,float){});
 if(loadGame(g.package,L"core")!=coreVersion){
@@ -1117,7 +1132,9 @@ fs::remove(endNote,ec);
 Child c=start(L"\""+self().wstring()+L"\" --play "+wide(g.package)+(headset?L" --headset":L""),home(),screen,false);
 if(!c.running)return {true,"The game could not start. Your antivirus may have blocked it."};
 bool seen=false;
+ULONGLONG from=GetTickCount64();
 while(WaitForSingleObject(c.running,seen?INFINITE:200)==WAIT_TIMEOUT)if(!seen&&FindWindowW(L"apkvrGame",nullptr)){seen=true;shown();}
+saveGame(g.package,L"seconds",std::to_string(strtoll(loadGame(g.package,L"seconds").c_str(),nullptr,10)+(long long)((GetTickCount64()-from)/1000)));
 DWORD code=0;
 GetExitCodeProcess(c.running,&code);
 finish(c);

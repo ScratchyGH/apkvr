@@ -7,6 +7,7 @@
 #include "sound.h"
 #include "vr.h"
 #include "capture.h"
+#include "headset.h"
 #include <psapi.h>
 #include <mmsystem.h>
 #include <algorithm>
@@ -54,6 +55,9 @@ if(recording)s+="  (recording)";
 SetWindowTextW(window,wide(s).c_str());
 }
 static std::atomic<bool> closing{false},resized{false};
+static std::atomic<bool> lockedOut{false},menuOpen{false};
+static std::atomic<int> menuRow{0},menuAct{-1};
+static constexpr int menuRows=7;
 static bool full;
 static int64_t rested;
 static Hardware hardware;
@@ -152,6 +156,38 @@ Sleep(4);
 }
 }
 static WireSpeed speed(Vec v,Vec w,uint32_t flags){return {(flags&3)==3?3ull:0ull,{v.x,v.y,v.z},{w.x,w.y,w.z}};}
+static bool menuInput(const VrState& s){
+static bool chord,pushed,pressed,settling;
+bool both=(s.buttons[0]&stickClick)&&(s.buttons[1]&stickClick);
+if(both&&!chord&&!lockedOut){
+menuOpen=!menuOpen;
+menuRow=0;
+pressed=true;
+settling=true;
+}
+chord=both;
+if(menuOpen&&!lockedOut){
+float y=std::fabs(s.stick[0].y)>std::fabs(s.stick[1].y)?s.stick[0].y:s.stick[1].y;
+if(std::fabs(y)>.6f){
+if(!pushed)menuRow=(menuRow+(y<0?1:menuRows-1))%menuRows;
+pushed=true;
+}else if(std::fabs(y)<.3f)pushed=false;
+bool go=s.trigger[0]>.7f||s.trigger[1]>.7f||(s.buttons[0]&primary)||(s.buttons[1]&primary);
+if(go&&!pressed)menuAct=menuRow.load();
+pressed=go;
+}
+if(menuOpen||lockedOut){
+settling=true;
+return true;
+}
+if(settling){
+bool held=false;
+for(int i=0;i<2;i++)held|=s.trigger[i]>.2f||s.squeeze[i]>.2f||(s.buttons[i]&(primary|secondary|menu|stickClick))||std::fabs(s.stick[i].x)>.3f||std::fabs(s.stick[i].y)>.3f;
+settling=held;
+return held;
+}
+return false;
+}
 static void followHeadset(const VrState& s){
 static uint64_t frameNumber;
 WireFrame f{};
@@ -181,6 +217,7 @@ f.gripSpeed[i]=speed(s.gripMove[i],s.gripTurn[i],s.gripFlags[i]);
 f.aimSpeed[i]=speed(s.aimMove[i],s.aimTurn[i],s.aimFlags[i]);
 if(s.trigger[i]>.8f&&shownFrames&&!revealed&&nowNs()-startedAt>45000000000LL)impatient=true;
 }
+if(menuInput(s))for(int i=0;i<2;i++)f.input[i]={s.held[i]?1u:0u,0,0,0,0,0};
 std::lock_guard<std::mutex> g(poseLock);
 pose=f;
 }
@@ -260,6 +297,7 @@ if(++drops>=3)pictureBroken=true;
 }
 }
 static void capture(bool on){
+if(on&&lockedOut)return;
 if(controls.captured==on)return;
 controls.captured=on;
 if(on){
@@ -363,6 +401,29 @@ auto* d=ImGui::GetForegroundDrawList();
 const ImU32 white=IM_COL32(233,232,226,255),dim=IM_COL32(208,207,200,255);
 auto tint=[](ImU32 c,float a){return (c&0xffffff)|((ImU32)(std::clamp(a,0.0f,1.0f)*(c>>24)+.5f)<<24);};
 auto say=[&](ImFont* f,float x,float y,ImU32 c,const std::string& s,float a=1){d->AddText(f,f->LegacySize,{std::round(x),std::round(y)},tint(c,a),s.c_str());};
+if(lockedOut){
+hudMoving=true;
+float k=std::clamp(std::min(H/640,W/820),.5f,3.0f),cx=W/2,cy=H/2-70*k,r=44*k,pulse=.55f+.45f*(float)std::sin((t-from)/1e9*2.6);
+d->AddRectFilled({0,0},{W,H},IM_COL32(17,17,19,232));
+d->AddRect({cx-r,cy-r},{cx+r,cy+r},white,10*k,0,3*k);
+d->AddRect({cx-r*.48f,cy-r*.48f},{cx+r*.48f,cy+r*.48f},tint(white,pulse),5*k,0,3*k);
+for(int i=-1;i<=1;i++){
+float o=i*r*.55f;
+d->AddLine({cx+o,cy-r},{cx+o,cy-r*1.34f},white,3*k);
+d->AddLine({cx+o,cy+r},{cx+o,cy+r*1.34f},white,3*k);
+d->AddLine({cx-r,cy+o},{cx-r*1.34f,cy+o},white,3*k);
+d->AddLine({cx+r,cy+o},{cx+r*1.34f,cy+o},white,3*k);
+}
+auto middle=[&](ImFont* f,float size,float y,ImU32 c,const std::string& s){
+float n=f->CalcTextSizeA(size,FLT_MAX,0,s.c_str()).x;
+if(n>W*.92f){size*=W*.92f/n;n=W*.92f;}
+d->AddText(f,size,{std::round((W-n)/2),std::round(y)},c,s.c_str());
+};
+middle(title,36*k,cy+r*1.9f,white,"Reconnect your Quest");
+middle(body,19*k,cy+r*1.9f+54*k,dim,label+" is paused until the headset that bought it is plugged back in.");
+ImGui::Render();
+return;
+}
 if(!revealed)openedAt=0;
 else if(!openedAt)openedAt=t;
 float open=openedAt?std::min(1.0f,(t-openedAt)/1.25e9f):0;
@@ -480,6 +541,7 @@ set(L"REFRACT_CPU",way==1?L"dynarmic":L"digitalis");
 set(L"BERBERIS_MODE",way==2?L"lite-translate-or-interpret":L"");
 set(L"BERBERIS_CHAIN",way==2?L"0":L"");
 set(L"BERBERIS_RETPRED",way==2?L"0":L"");
+set(L"BERBERIS_GEARUP_MIN_INSNS",hardware.memory>(14ull<<30)?L"":hardware.memory>(7ull<<30)?L"4":L"12");
 fprintf(stderr,"engine: %s\n",wayNames[way]);
 int heap=atoi(loadGame(package,L"heap").c_str());
 if(heap<128)heap=hardware.memory>(14ull<<30)?512:hardware.memory>(7ull<<30)?384:256;
@@ -542,7 +604,7 @@ std::string log=readLog(logFile(package));
 auto has=[&](const char* s){return log.find(s)!=std::string::npos;};
 for(auto s:{"DeviceApplicationIntegrity","PlayIntegrity","play.core.integrity","AppIntegrity"})if(has(s)&&seconds<300)return {label+" asks Meta to confirm that it runs on a real Quest. ApkVR is not one, so the game closed itself. It only runs on a headset.",false,false,"quest"};
 if(has("libpairipcore")||has("com.pairip"))return {label+" has protection that ties it to the device it was installed on, so it only runs on a headset.",false,false,"quest"};
-if(has("entitlement check for ")&&has("not in the owned list")&&seconds<180)return {label+" asks Meta whether you own it, and it isn't listed as a free game on the Meta store, so it closed itself.",false,false,"quest"};
+if(has("entitlement check for ")&&has("not in the owned list")&&seconds<180)return {label+(loadGame(package,L"store")=="headset"?" asks Meta whether you own it while running. Meta only answers that on the headset itself, so this one can't run on the PC.":" asks Meta whether you own it, and it isn't listed as a free game on the Meta store, so it closed itself."),false,false,"quest"};
 if(has("java.lang.OutOfMemoryError")&&atoi(loadGame(package,L"heap").c_str())<1024){
 int heap=std::max(256,atoi(loadGame(package,L"heap").c_str()))*2;
 saveGame(package,L"heap",std::to_string(std::min(1024,heap)));
@@ -567,6 +629,15 @@ return {shownFrames?label+" crashed while it was running. Copy report has the de
 }
 static void remember(){
 saveGame(package,pinned?L"graphics":inHeadset?L"vrlevel":L"level",std::to_string(level));
+}
+static void freeze(const Child& c,bool on){
+typedef LONG(WINAPI* Pause)(HANDLE);
+auto f=(Pause)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),on?"NtSuspendProcess":"NtResumeProcess");
+if(!f)return;
+struct{DWORD assigned,listed;ULONG_PTR ids[64];}list{};
+if(c.job&&QueryInformationJobObject(c.job,JobObjectBasicProcessIdList,&list,sizeof(list),nullptr)&&list.listed){
+for(DWORD i=0;i<list.listed;i++)if(HANDLE p=OpenProcess(PROCESS_SUSPEND_RESUME,FALSE,(DWORD)list.ids[i])){f(p);CloseHandle(p);}
+}else if(c.running)f(c.running);
 }
 static void announce(const std::string& head){
 fprintf(stderr,"graphics: %s, %s\n",head.c_str(),describe(level).c_str());
@@ -705,6 +776,22 @@ way=std::clamp(atoi(loadGame(id,L"way").c_str()),0,2);
 if(wchar_t b[8];GetEnvironmentVariableW(L"APKVR_WAY",b,8))way=std::clamp(_wtoi(b),0,2);
 bool compatible=hardware.software||setting(L"compatible",0)||loadGame(id,L"compatible")=="1";
 if(!startEngine(compatible)){report("The engine could not start. Your antivirus may have blocked it.");return 1;}
+if(loadGame(id,L"store")=="headset")std::thread([id]{
+std::string serial;
+int missed=0;
+while(!closing){
+bool here=!serial.empty()&&headsetThere(serial);
+if(!here){serial.clear();here=headsetProof(id,&serial)==Proof::owned;}
+missed=here?0:missed+1;
+if(here)lockedOut=false;
+else if(missed>=2)lockedOut=true;
+for(int i=0;i<8&&!closing;i++)Sleep(250);
+}
+}).detach();
+int64_t frozenAt=0;
+HANDLE frozen=nullptr;
+int rate=0,counted=0;
+int64_t countedAt=0;
 fprintf(stderr,"start: window after %d ms, engine after %d ms\n",shownAt,(int)((nowNs()-opened)/1000000));
 std::thread([]{
 if(memoryFree()<(6ull<<30))return;
@@ -754,7 +841,7 @@ std::string text;
 MSG msg{};
 while(msg.message!=WM_QUIT){
 HANDLE wait[]{frameReady,engine.running};
-bool moving=!revealed||hudMoving||controls.captured;
+bool moving=!revealed||hudMoving||controls.captured||menuOpen;
 DWORD got=MsgWaitForMultipleObjects(2,wait,FALSE,moving?(nowNs()<rested?(DWORD)((rested-nowNs())/1000000+1):8):200,QS_ALLINPUT);
 while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
 if(msg.message==WM_QUIT)break;
@@ -814,7 +901,7 @@ if(relaunch(end.memory?"Not enough memory.":"The game crashed."))continue;
 text="The engine could not start again.";
 break;
 }
-parkSplash();
+if(!frozen)parkSplash();
 int64_t t=nowNs();
 static int64_t minded;
 if(t-minded>1000000000){
@@ -822,16 +909,73 @@ minded=t;
 static bool was;
 if(was!=recording){was=recording;if(!was)stopClip();retitle();}
 PROCESS_MEMORY_COUNTERS_EX m{};
-if(counter&&GetProcessMemoryInfo(engine.running,(PROCESS_MEMORY_COUNTERS*)&m,sizeof(m)))used=m.PrivateUsage;
-static int64_t trimmed;
+if((counter||menuOpen)&&GetProcessMemoryInfo(engine.running,(PROCESS_MEMORY_COUNTERS*)&m,sizeof(m)))used=m.PrivateUsage;
+static int64_t trimmed,hostTrimmed;
+if(!hostTrimmed||(memoryFree()<(1200ull<<20)&&t-hostTrimmed>60000000000LL)){
+hostTrimmed=t;
+SetProcessWorkingSetSize(GetCurrentProcess(),(SIZE_T)-1,(SIZE_T)-1);
+}
 if(firstShown&&(!trimmed||(memoryFree()<(1200ull<<20)&&t-trimmed>60000000000LL))&&t-firstShown>8000000000LL){
 trimmed=t;
-SetProcessWorkingSetSize(GetCurrentProcess(),(SIZE_T)-1,(SIZE_T)-1);
 if(memoryFree()<(1200ull<<20)){
 fprintf(stderr,"memory: %d MB free, moving unused parts of the game out\n",(int)(memoryFree()>>20));
 SetProcessWorkingSetSize(engine.running,(SIZE_T)-1,(SIZE_T)-1);
 }
 }
+}
+if(t-countedAt>500000000){
+rate=countedAt?(int)std::lround((shownFrames-counted)*1e9/(t-countedAt)):0;
+counted=shownFrames;
+countedAt=t;
+}
+bool gate=lockedOut;
+if(gate&&frozen!=engine.running){
+if(!frozenAt)frozenAt=t;
+menuOpen=false;
+recording=false;
+capture(false);
+freeze(engine,true);
+frozen=engine.running;
+fprintf(stderr,"lock: the headset is gone, game paused\n");
+}
+if(!gate&&frozenAt){
+freeze(engine,false);
+frozen=nullptr;
+int64_t away=t-frozenAt;
+frozenAt=0;
+begin+=away;
+startedAt+=away;
+if(firstShown)firstShown+=away;
+if(revealedAt)revealedAt+=away;
+if(lastShown)lastShown=t;
+gap=0;
+lastCheck=t;
+darkFrom=0;
+fprintf(stderr,"lock: the headset is back, game resumed\n");
+}
+if(inHeadset){
+if(int act=menuAct.exchange(-1);act>=0&&menuOpen){
+if(act==1)vrRecentre();
+else if(act==2)wantPicture=true;
+else if(act==3){if(recording)recording=false;else startClip(label);retitle();}
+else if(act==4)stepDown=true;
+else if(act==5)stepUp=true;
+else if(act==6)PostMessageW(window,WM_CLOSE,0,0);
+if(act<4||act==6)menuOpen=false;
+}
+vrPanel(menuOpen||gate);
+if(gate)vrMenuCard("Reconnect your Quest",label+" is paused until the headset that bought it is plugged back in.",{},0);
+else if(menuOpen){
+SYSTEMTIME now;
+GetLocalTime(&now);
+char line[128];
+snprintf(line,sizeof(line),"%02d:%02d     %d FPS     %.1f GB     %s graphics",now.wHour,now.wMinute,rate,used.load()/1073741824.0,qualities[level].name);
+vrMenuCard(label,line,{"Back to the game","Recentre view","Take picture",recording?"Stop recording":"Record clip","Lower graphics","Raise graphics","Close game"},menuRow);
+}
+}
+if(gate){
+if((!IsIconic(window)||inHeadset))drawScreen(hud);
+continue;
 }
 if(int n=shownFrames;n!=seen){
 if(!firstShown){
@@ -858,10 +1002,11 @@ fprintf(stderr,"start: first frame after %lld ms, first picture after %lld ms\n"
 if(inHeadset){
 vrReveal(revealed);
 static int64_t told;
-if(!revealed&&t-told>400000000){
+if(!revealed&&!menuOpen&&t-told>400000000){
 told=t;
 double spent=(t-startedAt)/1e9;
 std::string s=!status.empty()?status:shownFrames&&spent>45?"Still loading. Pull a trigger to look anyway":usual&&spent*1000<usual?"Loading, "+std::to_string(std::max(1,(int)((usual-spent*1000)/1000)))+" seconds to go":spent>12&&!usual?"The first start of a game takes the longest":"Loading";
+if(status.empty()&&spent>4)s+="\nClick both thumbsticks for the ApkVR menu";
 fs::path icon=home()/L"games"/path8(id+".img");
 vrCard(label,s,icon.wstring());
 }

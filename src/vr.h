@@ -19,4 +19,7 @@ bool vrTakeShared(uint64_t session,const FrameHeader& h,const FrameView& v,bool 
 void vrTakePixels(const FrameHeader& h,const FrameView& v,bool quads,const uint8_t* pixels);
 void vrCard(const std::string& title,const std::string& text,const std::wstring& icon);
 void vrReveal(bool on);
+void vrPanel(bool on);
+void vrMenuCard(const std::string& title,const std::string& status,const std::vector<std::string>& rows,int chosen);
+void vrRecentre();
 void vrRumble(int hand,float strength,int64_t duration);

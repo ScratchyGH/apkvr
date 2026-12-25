@@ -14,6 +14,9 @@ struct LoadingData{float size[2],time,open,centre[2],half,round,amount,scale,pad
 static ComPtr<ID3D11Device> device;
 static ComPtr<ID3D11DeviceContext> context;
 static ComPtr<ID3D11PixelShader> glassShader,sceneryShader,loadingShader;
+static ComPtr<ID3D11Texture2D> reel;
+static ComPtr<ID3D11ShaderResourceView> reelView;
+static int reelShown=-1;
 static ComPtr<ID3D11Buffer> constants;
 static ComPtr<ID3D11SamplerState> sampler;
 static ComPtr<ID3D11Texture2D> copy;
@@ -61,7 +64,7 @@ ComPtr<ID3D11Texture2D> x;
 return SUCCEEDED(d->CreatePixelShader(glassPs,sizeof(glassPs),nullptr,&glassShader))&&SUCCEEDED(d->CreatePixelShader(backdropPs,sizeof(backdropPs),nullptr,&sceneryShader))&&SUCCEEDED(d->CreateBuffer(&b,nullptr,&constants))&&SUCCEEDED(d->CreateSamplerState(&s,&sampler))&&SUCCEEDED(d->CreateTexture2D(&t,&data,&x))&&SUCCEEDED(d->CreateShaderResourceView(x.Get(),nullptr,&blank));
 }
 void stopGlass(){
-glassShader.Reset();sceneryShader.Reset();loadingShader.Reset();constants.Reset();sampler.Reset();copy.Reset();behind.Reset();blank.Reset();context.Reset();device.Reset();
+glassShader.Reset();sceneryShader.Reset();loadingShader.Reset();reel.Reset();reelView.Reset();reelShown=-1;constants.Reset();sampler.Reset();copy.Reset();behind.Reset();blank.Reset();context.Reset();device.Reset();
 }
 static void bind(ID3D11PixelShader* shader,const void* data,size_t size,std::initializer_list<ID3D11ShaderResourceView*> views){
 D3D11_MAPPED_SUBRESOURCE m;
@@ -134,6 +137,61 @@ LoadingData v{{size.x,size.y},l.time,l.open,{l.x,l.y},l.half,l.round,l.amount,l.
 d->AddCallback([](const ImDrawList*,const ImDrawCmd* c){auto* v=(const LoadingData*)c->UserCallbackData;bind(loadingShader.Get(),v,48,{nullptr,behind.Get(),v->art});},&v,sizeof(v));
 quad(d,{0,0},size,l.art);
 reset(d);
+}
+static bool decodeReel(int frame){
+static const unsigned char* pack=nullptr;
+static IWICImagingFactory* factory=nullptr;
+if(!pack){
+HRSRC r=FindResourceW(nullptr,L"NEWS",(LPCWSTR)RT_RCDATA);
+HGLOBAL h=r?LoadResource(nullptr,r):nullptr;
+pack=h?(const unsigned char*)LockResource(h):nullptr;
+if(!pack)return false;
+}
+if(!factory){
+CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))return false;
+}
+uint32_t count,from,to;
+memcpy(&count,pack,4);
+if(!count)return false;
+frame=std::clamp(frame,0,(int)count-1);
+memcpy(&from,pack+4+frame*4,4);
+memcpy(&to,pack+8+frame*4,4);
+ComPtr<IWICStream> stream;
+ComPtr<IWICBitmapDecoder> decoder;
+ComPtr<IWICBitmapFrameDecode> picture;
+ComPtr<IWICFormatConverter> turned;
+UINT w=0,h=0;
+if(FAILED(factory->CreateStream(&stream))||FAILED(stream->InitializeFromMemory((BYTE*)pack+from,to-from))||FAILED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder))||FAILED(decoder->GetFrame(0,&picture))||FAILED(picture->GetSize(&w,&h))||FAILED(factory->CreateFormatConverter(&turned))||FAILED(turned->Initialize(picture.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))return false;
+if(!reel){
+D3D11_TEXTURE2D_DESC t{w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DYNAMIC,D3D11_BIND_SHADER_RESOURCE,D3D11_CPU_ACCESS_WRITE,0};
+if(FAILED(device->CreateTexture2D(&t,nullptr,&reel))||FAILED(device->CreateShaderResourceView(reel.Get(),nullptr,&reelView))){reel.Reset();return false;}
+}
+D3D11_MAPPED_SUBRESOURCE m;
+if(FAILED(context->Map(reel.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
+bool fine=SUCCEEDED(turned->CopyPixels(nullptr,m.RowPitch,m.RowPitch*h,(BYTE*)m.pData));
+context->Unmap(reel.Get(),0);
+return fine;
+}
+void drawNewsFrame(ImDrawList* d,int frame,ImVec2 centre,float half,float alpha){
+if(alpha<=0||!device)return;
+if(frame!=reelShown){
+if(!decodeReel(frame))return;
+reelShown=frame;
+}
+const float cut[4]{0,.06f,.94f,1};
+d->PushTexture((ImTextureID)(intptr_t)reelView.Get());
+d->PrimReserve(54,16);
+unsigned base=d->_VtxCurrentIdx;
+for(int y=0;y<4;y++)for(int x=0;x<4;x++){
+bool inner=x>0&&x<3&&y>0&&y<3;
+d->PrimWriteVtx({centre.x+(cut[x]*2-1)*half,centre.y+(cut[y]*2-1)*half},{cut[x],cut[y]},IM_COL32(255,255,255,inner?(int)(255*std::min(alpha,1.0f)):0));
+}
+for(int y=0;y<3;y++)for(int x=0;x<3;x++){
+unsigned a=base+y*4+x;
+for(unsigned i:{a,a+1,a+5,a,a+5,a+4})d->PrimWriteIdx((ImDrawIdx)i);
+}
+d->PopTexture();
 }
 void drawLogo(ImDrawList* d,ImVec2 p,float s,ImU32 colour){
 auto at=[&](float x,float y){return ImVec2(p.x+(x-52)/152*s,p.y+(y-72)/152*s);};

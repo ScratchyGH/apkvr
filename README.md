@@ -21,6 +21,8 @@ Based on Refract: https://github.com/MIXIDtheSilly/Refract
 
 The game gets the real position of your head and hands, the buttons, sticks and triggers, and vibration goes back to the controllers. It draws for the headset's own lenses, eye distance and refresh rate, and every picture is shown with the head position it was drawn for, so the headset can correct for delay. Movement types are not used there, you move the way the game was made. The window on the PC shows the left eye. Graphics are remembered separately for monitor and headset.
 
+Click both thumbsticks in a game for the ApkVR menu: time, frame rate and memory, recentre, take a picture, record a clip, raise or lower graphics, or close the game. Move with a stick and pick with a trigger or A.
+
 ## DirectLoad
 
 Plug a Quest or Pico into the PC with a USB cable and its games land in your library, in the folder **Directly Loaded Games**.
@@ -35,7 +37,9 @@ A new game brings its progress along when the headset hands it out: the files in
 
 **Save APK** writes a game back out as an unchanged `.apk`. A game with several files is saved as a folder with its `.apk` files and its `.obb` data.
 
-Games that cost money on the Meta store are not copied. They stay on the headset and give no strike. Nothing on the headset is changed.
+Games that cost money on the Meta store come over only if this headset installed them from the store, and they run only while it is plugged in. Others stay on the headset and give no strike. Nothing on the headset is changed.
+
+Once a headset has been plugged in, apkvr remembers the games it bought, so adding one of them again later gives no strike. It still only runs while that headset is plugged in. If a Quest is connected but apkvr cannot read it yet (USB debugging not allowed), a paid game is not added and gives no strike.
 
 ## Search
 
@@ -126,13 +130,20 @@ When a game is added, apkvr looks up its package name in [MetaMetadata](https://
 
 - Free on the store: it runs, and its question whether you own it is answered with yes.
 - Not on the store, like games from SideQuest or your own: it runs.
-- Costs money: apkvr removes it from its library and gives a strike. Your own files stay.
+- Costs money, and a Quest plugged in by USB installed it from the Meta store: it runs, locked to that headset. Unplug the headset and the game pauses until it is back. ApkVR does not answer Meta's ownership question for these, so games that ask while running close themselves.
+- Costs money and no Quest you have plugged in is known to own it: apkvr removes it from its library and gives a strike. Your own files stay.
+
+The headset lock needs developer mode and USB debugging, and the USB tool from the DirectLoad tab. It is a check over USB, not copy protection that cannot be broken.
 
 Adding several paid games at once is one strike. The third one bans the PC. Strikes are tied to the PC's hardware ID. They are kept on a small server (`server/worker.js`, a Cloudflare Worker) and on the PC, in the games folder, in `%ProgramData%\ApkVR` and in the registry under `HKCU\Software\ApkVR`. Without internet a strike counts on the PC and reaches the server later.
 
 apkvr asks the server at every start. It sends a SHA-256 hash of the hardware ID and, for a strike, the package names of the paid games. The server looks up the price itself before it counts anything.
 
 The ban screen shows a code. Adding that code to `unban.txt` in this repository sets the PC back to no strikes. While the code is in the file, the server gives that PC no new strikes, so take it out again afterwards.
+
+## Favourites and time played
+
+Press **Favourite** on a game to keep it at the top of the library. **More** shows how long you have played it.
 
 ## Weak or missing graphics card
 
