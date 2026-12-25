@@ -231,10 +231,12 @@ const clamp=n=>Math.max(-1,Math.min(1,n))
 const film=$('.hero video'),screenBox=$('.screen'),view=$('.view')
 const root=document.documentElement,area=$('#movement'),walkBox=$('#walk'),wx=walkBox.getContext('2d'),gripBox=$('#grip'),key=$('#key')
 const items=[...document.querySelectorAll('.types li')]
-let grips=null,near=false,running=false,queued=false,pos=scrollY,rush=0,shown=-1,last=0,pointer
+const probe=document.createElement('canvas').getContext('webgl'),info=probe&&probe.getExtension('WEBGL_debug_renderer_info')
+const weak=!probe||/basic render|swiftshader|llvmpipe|software/i.test(info?probe.getParameter(info.UNMASKED_RENDERER_WEBGL):'')
+let drawn=-1,grips=null,near=false,running=false,queued=false,pos=scrollY,rush=0,shown=-1,last=0,pointer
 function size(){
 if(!still)root.classList.toggle('stage',innerHeight>=560)
-const k=Math.min(devicePixelRatio||1,1),w=walkBox.clientWidth*k|0,h=walkBox.clientHeight*k|0
+const k=weak?.6:1,w=walkBox.clientWidth*k|0,h=walkBox.clientHeight*k|0
 if(walkBox.width!==w||walkBox.height!==h){walkBox.width=w;walkBox.height=h}
 if(grips)grips.size(w,h)
 }
@@ -244,6 +246,8 @@ const dt=Math.min(.05,(ms-last)/1000||.016),was=pos
 last=ms
 pos+=(scrollY-pos)*(1-Math.exp(-dt*12))
 rush+=(Math.min(1,Math.abs(pos-was)/dt/2000)-rush)*(1-Math.exp(-dt*6))
+if(weak&&Math.abs(pos-drawn)<1){requestAnimationFrame(frame);return}
+drawn=pos
 const top=area.getBoundingClientRect().top+scrollY
 const q=(pos-top)/(area.offsetHeight-innerHeight)*5,i=cut(Math.floor(q),0,4)
 const v=scene(wx,walkBox.width,walkBox.height,q,innerWidth<=860,ms/1000)
@@ -270,14 +274,14 @@ screenBox.style.setProperty('--x',clamp((pointer.clientX-r.left-r.width/2)/(r.wi
 screenBox.style.setProperty('--y',clamp((pointer.clientY-r.top-r.height/2)/(r.height/2)).toFixed(3))
 pointer=null})
 pointer=v},{passive:true})
-addEventListener('resize',()=>{size();start();lift()})
+addEventListener('resize',()=>{drawn=-1;size();start();lift()})
 addEventListener('load',()=>{size();lift()})
 size()
 lift()
 new IntersectionObserver(e=>{if(e[0].isIntersecting&&!still)film.play().catch(()=>0)
 else film.pause()}).observe(film)
 new IntersectionObserver(e=>{near=e[0].isIntersecting;start()}).observe(area)
-if(!still)new IntersectionObserver(async(e,o)=>{
+if(!still&&!weak)new IntersectionObserver(async(e,o)=>{
 if(!e[0].isIntersecting)return
 o.disconnect()
 const m=await import('./models/hands.js')
