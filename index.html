@@ -35,9 +35,11 @@ header .get{padding:9px 20px;font-size:15px}
 .hero.drag{cursor:grabbing}
 .hero canvas{position:absolute;left:calc(50% - 50vw);top:0;width:100vw;height:100%;touch-action:pan-y;opacity:0;transition:opacity .8s;-webkit-mask-image:linear-gradient(transparent,#000 8%,#000 90%,transparent);mask-image:linear-gradient(transparent,#000 8%,#000 90%,transparent)}
 .hero canvas.on{opacity:1}
-.words{position:relative;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;height:100%;width:52%;pointer-events:none}
+.hero img{position:absolute;pointer-events:none;transition:opacity .8s;-webkit-mask-image:radial-gradient(closest-side,#000 80%,transparent);mask-image:radial-gradient(closest-side,#000 80%,transparent)}
+.hero canvas.on~img{opacity:0}
+.words{position:relative;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;height:100%;width:60%;pointer-events:none}
 .words a{pointer-events:auto}
-.hero h1{font-size:clamp(44px,6.6vw,100px)}
+.hero h1{font-size:clamp(40px,4.9vw,74px)}
 .hero h1 span{display:block;background:linear-gradient(95deg,var(--aqua),var(--violet));-webkit-background-clip:text;background-clip:text;color:transparent;padding-bottom:.08em}
 .hero p{font-size:20px;max-width:24em;margin:24px 0 34px}
 .hero small{display:block;margin-top:16px;color:var(--silver);font-size:14px}
@@ -119,6 +121,7 @@ footer p+p{margin-top:6px}
 <main id="top">
 <div class="hero wrap">
 <canvas id="three" role="img" aria-label="A 3D VR headset that turns into a chip and the ApkVR logo"></canvas>
+<img id="poster" src="data:image/webp;base64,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" alt="">
 <div class="words">
 <h1>Quest games, <span>on your PC</span></h1>
 <p>Drop a game's .apk on ApkVR. Play it on your monitor with mouse and keyboard, or in a PC VR headset.</p>
@@ -237,7 +240,7 @@ return{F,cx,cy,roll:-roll,scale:phone?2.5:2.2,hands:[{at:[L[0],L[1]+e,L[2]],turn
 const clamp=n=>Math.max(-1,Math.min(1,n))
 const screenBox=$('.screen'),view=$('.view')
 const hero=$('.hero'),gl3=$('#three'),gl=gl3.getContext('webgl2',{antialias:false,alpha:true,powerPreference:'high-performance'})
-const root=document.documentElement,area=$('#movement'),walkBox=$('#walk'),wx=walkBox.getContext('2d'),gripBox=$('#grip'),key=$('#key')
+const poster=$('#poster'),root=document.documentElement,area=$('#movement'),walkBox=$('#walk'),wx=walkBox.getContext('2d'),gripBox=$('#grip'),key=$('#key')
 const items=[...document.querySelectorAll('.types li')]
 let prog,U,ready=false,seen=true,near=false,mx=0,my=0,grips=null,pos=scrollY,was=scrollY,rush=0,shown=-1,last=0
 let yaw=0,pitch=0,spin=0,drag=null,shape=0,next=0,morph=0,wait=0,age=0,scale=Math.min(devicePixelRatio||1,1.25),top3=scale,slow=16
@@ -418,7 +421,7 @@ float2 sp=(pix-ua.xy)/R;
 sp.y=-sp.y;
 float3 bg=float3(17.0,17.0,19.0)/255.0;
 float2 g=float2(sp.x*0.55,sp.y*0.75-0.05);
-bg+=float3(0.058,0.058,0.064)*exp(-dot(g,g)*0.9)*uc.w*smoothstep(1.9,0.8,length(sp));
+bg+=float3(0.058,0.058,0.064)*exp(-dot(g,g)*0.9)*uc.w*(1.0-smoothstep(0.8,1.9,length(sp)));
 float3 ro=float3(0.0,uc.z,9.0);
 float3 rd=normalize(float3(sp,0.0)-ro);
 float px=1.0/(R*9.0);
@@ -448,7 +451,7 @@ if(cover<0.999&&rd.y<-0.001&&ud.w>0.0){
 float tf=(floorY-ro.y)/rd.y;
 fp=ro+rd*tf;
 float2 f=float2(fp.x,fp.z*1.3);
-fade=exp(-dot(f,f)*0.55)*uc.w*smoothstep(1.95,1.3,length(sp));
+fade=exp(-dot(f,f)*0.55)*uc.w*(1.0-smoothstep(1.3,1.95,length(sp)));
 floorHit=fade>0.004;
 }
 float3 n=gr(0.0);
@@ -462,20 +465,8 @@ nn+=e*world(hit+e*0.0022).x;
 n=normalize(nn);
 }
 bool isHit=cover>=0.999;
-float area=smoothstep(3.0,1.2,fp.x*fp.x+fp.z*fp.z);
-if(isHit||(floorHit&&area>0.0)){
-float3 so=isHit?hit+n*0.012:fp+float3(0.0,0.01,0.0);
-float3 sd=isHit?normalize(float3(-0.55,0.75,0.55)):normalize(float3(-0.12,1.0,0.12));
-float soft=isHit?11.0:2.2;
-float t=0.03,s=1.0;
-for(int i=0;i<22+N;i++){
-float h=world(so+sd*t).x;
-s=min(s,soft*h/t);
-t+=clamp(h,0.03,0.22);
-if(s<0.02||t>2.4)break;
-}
-shadow=smoothstep(0.0,1.0,s);
-}
+float area=(1.0-smoothstep(1.2,3.0,fp.x*fp.x+fp.z*fp.z));
+if(floorHit)shadow=1.0-0.8*exp(-(fp.x*fp.x*1.1+fp.z*fp.z*3.0));
 if(isHit){
 float occ=0.0,w=1.0;
 for(int i=1;i<=3+N;i++){
@@ -490,7 +481,7 @@ col+=float3(0.030,0.030,0.034)*fade*ud.w;
 col*=1.0-(1.0-shadow)*0.80*fade*ud.w*(cover>=0.999?0.0:area);
 }
 if(cover>0.0){
-float3 c=film(shade(toObject(hit),n,-rd,id,isHit?shadow:0.8,ao));
+float3 c=film(shade(toObject(hit),n,-rd,id,isHit?1.0:0.8,ao));
 col=lerp(col,c,cover*ud.w);
 }
 return float4(col,1.0);
@@ -515,6 +506,15 @@ gl3.classList.add('on')
 poll()
 }
 function change(){if(!morph){next=(shape+1)%3;morph=.001;wait=0}}
+function spot(w,h){
+return innerWidth<=860?[w*.5,h*.46,Math.min(w*.4,h*.37)]:[w*.74,h*.5,Math.min(w*.19,h*.36)]
+}
+function place(){
+const w=gl3.clientWidth,h=gl3.clientHeight,[x,y,R]=spot(w,h),s=poster.style
+s.width=s.height=R*4.5+'px'
+s.left=gl3.offsetLeft+x-R*2.25+'px'
+s.top=y-R*2.25+'px'
+}
 function hero3(t,dt){
 age+=dt
 wait+=dt
@@ -525,14 +525,13 @@ const k=morph<.5?4*morph**3:1-(-2*morph+2)**3/2
 const phone=innerWidth<=860
 const w=Math.max(1,gl3.clientWidth*scale|0),h=Math.max(1,gl3.clientHeight*scale|0)
 if(gl3.width!==w||gl3.height!==h){gl3.width=w;gl3.height=h}
-const cx=w*(phone?.5:.71),cy=h*(phone?.46:.5),R=phone?Math.min(w*.4,h*.37):Math.min(w*.19,h*.36)
-const enter=1-(1-Math.min(1,age/2.2))**4
+const[fx,cy0,R]=spot(w,h),cx=fx,cy=cy0
 if(!drag){spin*=Math.exp(-dt*2.2);yaw+=spin*dt;if(Math.abs(spin)<.4){const home=Math.round(yaw/6.2832)*6.2832;yaw+=(home-yaw)*(1-Math.exp(-dt*1.4))}}
-const sway=still?0:Math.sin(t*.7)*.22
+const ramp=still?0:Math.min(1,age/2),sway=Math.sin(age*.7)*.22*ramp
 const face=[1,1,.5],lean=[0,.2,0],to=morph?next:shape
 const flat=mix(face[shape],face[to],k),tip=mix(lean[shape],lean[to],k)
-const a=(.42+mx*.45+sway)*flat+yaw+(morph?k*6.2832:0)-(1-enter)*2.4
-const b=(.02+my*.22+Math.sin(t*.9)*.05)*flat+pitch+tip
+const a=(.42+mx*.45+sway)*flat+yaw+(morph?k*6.2832:0)
+const b=(.02+my*.22+Math.sin(age*.9)*.05*ramp)*flat+pitch+tip
 gl.viewport(0,0,w,h)
 gl.disable(gl.SCISSOR_TEST)
 gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT)
@@ -540,7 +539,7 @@ gl.enable(gl.SCISSOR_TEST)
 const half=R*2.25|0
 gl.scissor(Math.max(0,cx-half|0),Math.max(0,h-cy-half|0),half*2,half*2)
 gl.uniform4f(U.ua,cx,cy,R,t)
-gl.uniform4f(U.ub,shape,morph?next:shape,morph,-(1-enter)*.6+Math.sin(t*1.3)*.035)
+gl.uniform4f(U.ub,shape,morph?next:shape,morph,Math.sin(age*1.3)*.035*ramp)
 gl.uniform4f(U.uc,a,b,2.2,1)
 gl.uniform4f(U.ud,0,0,0,1)
 gl.uniform4f(U.ue,0,-1,1,1)
@@ -560,6 +559,7 @@ const r=screenBox.getBoundingClientRect()
 screenBox.style.setProperty('--x',clamp((v.clientX-r.left-r.width/2)/(r.width/2)).toFixed(3))
 screenBox.style.setProperty('--y',clamp((v.clientY-r.top-r.height/2)/(r.height/2)).toFixed(3))},{passive:true})
 function size(){
+place()
 if(!still)root.classList.toggle('stage',innerHeight>=560)
 const k=Math.min(devicePixelRatio||1,1.5),w=walkBox.clientWidth*k|0,h=walkBox.clientHeight*k|0
 if(walkBox.width!==w||walkBox.height!==h){walkBox.width=w;walkBox.height=h}
