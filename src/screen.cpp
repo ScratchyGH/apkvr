@@ -402,7 +402,7 @@ context->CopySubresourceRegion(strip.Get(),0,0,i,0,p.texture.Get(),0,&b);
 stripFull=true;
 }
 static void record(){
-bool shot=wantPicture,film=recording;
+bool shot=wantPicture,film=recording||replaying;
 if(!shot&&!film){if(peek[0]){for(auto& p:peek)p.Reset();peekAt=0;}return;}
 ComPtr<ID3D11Texture2D> back;
 if(FAILED(chain->GetBuffer(0,IID_PPV_ARGS(&back))))return;

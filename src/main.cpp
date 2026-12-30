@@ -4,6 +4,7 @@
 #include "store.h"
 #include "glass.h"
 #include "headset.h"
+#include "send.h"
 #include "care.h"
 #include "sound.h"
 #include "common.h"
@@ -28,7 +29,7 @@ static ID3D11Device* device;
 static ID3D11DeviceContext* context;
 static IDXGISwapChain* chain;
 static ID3D11RenderTargetView* target;
-static ImFont *body,*strong,*title,*small;
+static ImFont *body,*strong,*title,*small,*marks;
 static float dpi=1;
 static int busyFrames=3,page;
 static UINT resizeW,resizeH;
@@ -90,8 +91,38 @@ wake();
 CoUninitialize();
 }).detach();
 }
-static void launch(Game g,bool headset){
-saveGame(g.package,L"view",headset?"headset":"");
+static Outcome fixGame(const Game& g,const std::function<void()>& shown){
+struct Try{const char *way,*compatible;int graphics;};
+static const Try tries[]{{"0","",-1},{"0","1",-1},{"1","",-1},{"1","1",-1},{"2","1",-1},{"0","1",lowest},{"2","1",lowest}};
+static constexpr int count=(int)std::size(tries);
+static const wchar_t* keys[]{L"way",L"compatible",L"graphics",L"level"};
+std::string was[4];
+for(int i=0;i<4;i++)was[i]=loadGame(g.package,keys[i]);
+auto back=[&]{for(int i=0;i<4;i++)saveGame(g.package,keys[i],was[i]);};
+fs::path mark=logFile(g.package);
+mark.replace_extension(L".probe");
+struct Flag{Flag(){SetEnvironmentVariableW(L"APKVR_PROBE",L"1");}~Flag(){SetEnvironmentVariableW(L"APKVR_PROBE",nullptr);}}flag;
+for(int i=0;i<count;i++){
+saveGame(g.package,L"way",tries[i].way);
+saveGame(g.package,L"compatible",tries[i].compatible);
+saveGame(g.package,L"graphics",tries[i].graphics<0?"":std::to_string(tries[i].graphics));
+saveGame(g.package,L"level","");
+std::error_code ec;
+fs::remove(mark,ec);
+say("Fixing "+g.name+", try "+std::to_string(i+1)+" of "+std::to_string(count)+". The game closes by itself. Close it yourself to stop.",false);
+wake();
+bool started=false;
+Outcome o=play(g,[&]{started=true;shown();},false);
+std::string verdict=readLog(mark);
+if(verdict=="ok")return {false,g.name+" runs now. ApkVR kept the settings that did it."};
+if(!started){back();return o;}
+if(verdict!="no"){back();return {false,"Stopped. "+g.name+" has its old settings."};}
+}
+back();
+return {true,"None of the settings got "+g.name+" running. Use Copy report to send what went wrong."};
+}
+static void launch(Game g,bool headset,bool fixing=false){
+if(!fixing)saveGame(g.package,L"view",headset?"headset":"");
 {
 std::lock_guard<std::recursive_mutex> l(lock);
 if(!playing.empty())return;
@@ -99,11 +130,16 @@ playing=g.package;
 started=false;
 notice.clear();
 }
-std::thread([g,headset]{
+std::thread([g,headset,fixing]{
 Outcome o;
-try{o=play(g,[]{std::lock_guard<std::recursive_mutex> l(lock);started=true;wake();PostMessageW(window,WM_APP+7,1,0);if(setting(L"hide",0))PostMessageW(window,WM_APP+3,1,0);},headset);}
+try{autoBackUp(g);}catch(const std::exception&){}
+try{
+std::function<void()> shown=[]{std::lock_guard<std::recursive_mutex> l(lock);started=true;wake();PostMessageW(window,WM_APP+7,1,0);if(setting(L"hide",0))PostMessageW(window,WM_APP+3,1,0);};
+o=fixing?fixGame(g,shown):play(g,shown,headset);
+}
 catch(const std::exception& e){o={true,e.what()};}
-say(o.failed?o.text:"",o.failed);
+headsetSleepAgain();
+say(o.failed||fixing?o.text:"",o.failed);
 {
 std::lock_guard<std::recursive_mutex> l(lock);
 shut=banned();
@@ -117,6 +153,16 @@ wake();
 }).detach();
 }
 static void launch(Game g){launch(g,loadGame(g.package,L"view")=="headset");}
+static void runNamed(const std::string& package){
+Game g;
+{
+std::lock_guard<std::recursive_mutex> l(lock);
+for(auto& q:games)if(q.package==package&&!q.offered)g=q;
+if(working||offer||shut)return;
+}
+if(g.package.empty())say("That game is no longer in your library.",true);
+else launch(g);
+}
 static void checkGames(){
 std::thread([]{
 bool was=banned();
@@ -202,7 +248,7 @@ list->Release();
 d->Release();
 return out;
 }
-static fs::path chooseSave(const std::string& name,bool folder,bool save=false,bool open=false){
+static fs::path chooseSave(const std::string& name,bool folder,bool save=false,bool open=false,const fs::path& from={}){
 fs::path out;
 std::wstring file;
 for(wchar_t c:wide(name))if(c>=32&&!wcschr(L"<>:\"/\\|?*",c))file+=c;
@@ -213,6 +259,10 @@ if(FAILED(folder||open?CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPR
 DWORD o=0;
 d->GetOptions(&o);
 d->SetOptions(o|FOS_FORCEFILESYSTEM|(folder?FOS_PICKFOLDERS:0));
+if(std::error_code ec;!from.empty()&&fs::exists(from,ec)){
+IShellItem* start=nullptr;
+if(SUCCEEDED(SHCreateItemFromParsingName(from.c_str(),nullptr,IID_PPV_ARGS(&start)))){d->SetFolder(start);start->Release();}
+}
 if(!folder){
 COMDLG_FILTERSPEC f{save?L"ApkVR save":L"Android app",save?L"*.apkvrsave":L"*.apk"};
 d->SetFileTypes(1,&f);
@@ -252,7 +302,7 @@ saving.clear();
 }
 if(g.package.empty())return;
 if(!back&&!hasSave(g.package)){say(g.name+" has no save yet. Play it once first.",false);return;}
-fs::path f=chooseSave(g.name,false,true,back);
+fs::path f=chooseSave(g.name,false,true,back,back?autoSaves(g.package):fs::path());
 if(f.empty())return;
 job([g,f,back]{
 if(back)restore(g,f,tell);
@@ -671,13 +721,14 @@ text(small,{x,y+S(21)},musty,note.empty()?g.played?"Played on this PC":"Not play
 weigh();
 y+=S(52);
 struct Line{const char *name,*hint;int act;};
-static const Line lines[]{{"Copy report","What to send when a game doesn't work",0},{"Open log","Everything the game wrote last time",1},{"Add .obb file","For games that keep their data in a second file",6},{"Keys for this game","Change keyboard and gamepad buttons",2},{"How it runs","",7},{"Back up save","Puts your progress in one file",3},{"Restore save","Brings a backed up save back",4},{"Pictures and clips","F8 and F9 make them while you play",5}};
-float row=S(44);
+static const Line lines[]{{"Copy report","What to send when a game doesn't work",0},{"Open log","Everything the game wrote last time",1},{"Add .obb file","For games that keep their data in a second file",6},{"Keys for this game","Change keyboard and gamepad buttons",2},{"How it runs","",7},{"Back up save","Puts your progress in one file",3},{"Restore save","A backup of yours or an automatic one",4},{"Pictures and clips","F8 and F9 make them while you play",5},{"Desktop shortcut","Starts this game from your desktop",8},{"Fix this game","Tries other settings until it runs",9}};
+float row=std::clamp((bottom-S(8)-y)/(float)std::size(lines),S(27),S(44));
+bool tight=row<S(41);
 static const char* ways[]{"Fast. Changes by itself if the game won't start","Exact. Closest to a real Quest, a bit slower","Careful. Slowest, for games that crash"};
 int way=std::clamp(atoi(loadGame(g.package,L"way").c_str()),0,2);
 for(auto& r:lines){
 bool over;
-if(hit(r.name,{x-S(6),y},{inner+S(12),row},over,(r.act!=3&&r.act!=4&&r.act!=6)||(!mine&&!busy))){
+if(hit(r.name,{x-S(6),y},{inner+S(12),row},over,(r.act!=3&&r.act!=4&&r.act!=6&&r.act!=9)||(!mine&&!busy&&playing.empty()))){
 switch(r.act){
 case 0:copyText(describeGame(g));say("The report is copied. Paste it wherever you want to send it. Your Windows name is taken out.",false);break;
 case 1:{
@@ -691,6 +742,12 @@ case 6:saving=g.package;PostMessageW(window,WM_APP+9,0,0);break;
 case 2:keysFor=g.package;page=controlsPage;break;
 case 7:saveGame(g.package,L"way",std::to_string((std::clamp(atoi(loadGame(g.package,L"way").c_str()),0,2)+1)%3));break;
 case 3:case 4:saving=g.package;PostMessageW(window,r.act==3?WM_APP+5:WM_APP+6,0,0);break;
+case 8:{
+bool ok=putOnDesktop(g);
+say(ok?g.name+" is on your desktop.":"Windows would not make the shortcut.",!ok);
+break;
+}
+case 9:more=false;launch(g,false,true);break;
 case 5:{
 PWSTR p=nullptr;
 std::error_code ec;
@@ -705,8 +762,17 @@ if(fs::exists(dir,ec))ShellExecuteW(window,L"open",dir.c_str(),nullptr,nullptr,S
 }
 float warm=Motion::glide(std::string("more ")+r.name,over?1:0,14);
 if(warm>.01f)ImGui::GetWindowDrawList()->AddRectFilled({x-S(6),y},{x+inner+S(6),y+row-S(3)},ink(white,.07f*warm),S(13));
+if(tight){
+text(body,{x+S(8),y+(row-S(3)-body->LegacySize)/2},white,r.name);
+if(r.act==7){
+static const char* brief[]{"Fast","Exact","Careful"};
+ImVec2 z=measure(small,brief[way]);
+text(small,{x+inner-z.x-S(8),y+(row-S(3)-small->LegacySize)/2},musty,brief[way]);
+}
+}else{
 text(body,{x+S(8),y+S(4)},blend(white,white,1),r.name);
 text(small,{x+S(8),y+S(23)},blend(silver,musty,warm),fit(small,r.act==7?ways[way]:r.hint,inner-S(16)));
+}
 y+=row;
 }
 fade=old;
@@ -802,7 +868,7 @@ ImGui::SetCursorScreenPos(p);
 ImGui::BeginChild(id,{w,h},0,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoInputs);
 static std::map<std::string,float> goal;
 float& g=goal[key];
-if(fade>.6f&&!covered())g-=ImGui::GetIO().MouseWheel*S(110);
+if(fade>.6f&&!covered()&&!newsShowing())g-=ImGui::GetIO().MouseWheel*S(110);
 g=std::clamp(g,0.0f,std::max(0.0f,content-h));
 scroll=Motion::glide("scroll "+key,g,15);
 o={p.x,p.y-scroll};
@@ -815,7 +881,7 @@ ImGui::GetWindowDrawList()->AddRectFilled({p.x+w-S(8),p.y+top+room*scroll/conten
 };
 static bool within(ImVec2 a,ImVec2 size){
 ImVec2 q=ImGui::GetIO().MousePos;
-return ImGui::IsMousePosValid()&&!covered()&&q.x>=a.x&&q.y>=a.y&&q.x<a.x+size.x&&q.y<a.y+size.y;
+return ImGui::IsMousePosValid()&&!newsShowing()&&!covered()&&q.x>=a.x&&q.y>=a.y&&q.x<a.x+size.x&&q.y<a.y+size.y;
 }
 static Game* find(const std::string& package){
 for(auto& g:games)if(g.package==package)return &g;
@@ -1124,7 +1190,7 @@ static const Action actions[]{
 {nullptr,'1',-1,"","Hold to move only the left hand with the mouse"},{nullptr,'2',-1,"","Hold to move only the right hand with the mouse"},
 {"Mouse wheel",0,-1,"","Push your hands out or pull them in"},
 {nullptr,VK_MENU,-1,"","Hold to step around without the game's movement"},{nullptr,'R',-1,"","Reset hands and view"},{nullptr,'M',-1,"","Change movement type while playing"},
-{nullptr,'N',-1,"","Mute or unmute the microphone"},{nullptr,VK_F8,-1,"","Save a picture"},{nullptr,VK_F9,-1,"","Start or stop recording a clip"},
+{nullptr,'N',-1,"","Mute or unmute the microphone"},{nullptr,VK_F7,-1,"","Save an instant replay"},{nullptr,VK_F8,-1,"","Save a picture"},{nullptr,VK_F9,-1,"","Start or stop recording a clip"},
 {nullptr,VK_F5,-1,"","Lower the graphics"},{nullptr,VK_F6,-1,"","Raise the graphics"},{nullptr,VK_F11,-1,"","Fullscreen"},
 {"Esc",0,-1,"","Free the mouse. Click the game to go back in"}};
 static std::string keyName(int k){
@@ -1255,10 +1321,12 @@ std::stable_partition(hs.games.begin(),hs.games.end(),[](auto& g){return g.state
 float row=S(66),head=S(166);
 int shown=(int)hs.games.size();
 bool rows=hs.link==Link::ready&&shown;
-Page view("direct",p,w,h,top+head+(rows?S(14)+S(30)+row*shown:S(290))+S(90));
+static char code[8],address[32];
+int way=std::clamp(setting(L"directway",0),0,3);
+Page view("direct",p,w,h,top+head+(rows?S(14)+S(30)+row*shown:S(480))+S(90));
 float x=view.o.x+S(24),y=view.o.y+top-S(6),e=view.o.x+w-S(24),in=e-x-S(52);
 slab({x,y},{e,y+head},clear(28));
-float list=y+head+S(14),tall=rows?S(30)+row*shown:S(276);
+float list=y+head+S(14),tall=rows?S(30)+row*shown:S(466);
 if(hs.link!=Link::reading)slab({x,list},{e,list+tall},clear(28));
 behindHere();
 x+=S(26);
@@ -1266,7 +1334,7 @@ std::string big,little,label;
 int act=0;
 auto count=[&](Grab s){return std::count_if(hs.games.begin(),hs.games.end(),[&](auto& g){return g.state==s;});};
 switch(hs.link){
-case Link::none:big="Plug in your headset";little="Use a USB cable that carries data. ApkVR finds the headset by itself.";break;
+case Link::none:big="Connect your headset";little="Pick a way below that fits your cable. ApkVR does the rest.";break;
 case Link::tool:big=hs.trouble.empty()?"DirectLoad needs one small download":"Headset found";little="Google's USB tool, 8 MB. ApkVR uses it to talk to the headset.";label="Download";act=1;break;
 case Link::off:big="Headset found, but it is closed off";little="Turn on developer mode, then plug it in again. The steps are below.";break;
 case Link::driver:big="Windows is missing the headset's driver";little="Unzip Meta's ADB driver, right-click android_winusb.inf and choose Install. Then plug the headset in again.";label="Get driver";act=2;break;
@@ -1277,6 +1345,7 @@ case Link::ready:{
 big=hs.name;
 size_t left=count(Grab::waiting)+count(Grab::busy),have=count(Grab::added);
 little=!shown?"No games are installed on it.":left?std::to_string(left)+(left==1?" game":" games")+(setting(L"direct",1)?" to copy. You can keep using ApkVR.":" can be copied."):std::to_string(have)+(have==1?" game is":" games are")+" in your library, under "+directLabel+".";
+if(hs.serial.find(':')==std::string::npos&&hs.serial.find("_adb-tls")==std::string::npos){label="Go wireless";act=4;}
 break;
 }
 }
@@ -1287,7 +1356,11 @@ text(title,{x+(turning?S(34):0),y+S(20)},white,fit(title,big,room-S(34)));
 text(body,{x,y+S(56)},musty,fit(body,little,room));
 if(act&&button((label+"##direct").c_str(),{x+in-S(150),y+S(28)},{S(150),S(42)},1,act!=1||!working)){
 if(act==1)job([]{getUsbTool(tell);headsetEvent();});
-else ShellExecuteW(window,L"open",L"https://developers.meta.com/horizon/downloads/package/oculus-adb-drivers/",nullptr,nullptr,SW_SHOWNORMAL);
+else if(act==2)ShellExecuteW(window,L"open",L"https://developers.meta.com/horizon/downloads/package/oculus-adb-drivers/",nullptr,nullptr,SW_SHOWNORMAL);
+else job([]{
+std::string trouble=headsetGoWireless();
+say(trouble.empty()?"Wireless now. You can unplug the cable.":trouble,!trouble.empty());
+});
 }
 if(act==1){
 ImVec2 z=measure(small,"Terms");
@@ -1300,14 +1373,83 @@ d->AddLine({x,y+S(92)},{x+in,y+S(92)},ink(white,.07f));
 if(choice("direct","Copy games by itself","As soon as the headset is plugged in",{x,y+S(108)},in,L"direct",1,{{"Off",0},{"On",1}}))headsetEvent();
 if(hs.link==Link::reading)return;
 if(!rows){
-float at=list+S(22);
-text(strong,{x,at},white,"The first time");
-at+=S(32);
+float at=list+S(20);
+if(choice("directway","Get games over","Pick the way that fits your cable",{x,at},in,L"directway",0,{{"Cable",0},{"Code",1},{"Address",2},{"Browser",3}}))headsetEvent();
+at+=S(60);
+bool tool=usbToolReady();
+float foot=list+tall-S(58),vx=x;
+auto video=[&](const char* name,const wchar_t* url){
+float width=measure(strong,std::string(name).substr(0,std::string(name).find("##"))).x+S(36);
+if(button(name,{vx,foot},{width,S(38)}))ShellExecuteW(window,L"open",url,nullptr,nullptr,SW_SHOWNORMAL);
+vx+=width+S(10);
+};
+auto entry=[&](const char* id,const char* hint,char* into,size_t room,ImGuiInputTextFlags flags){
+ImGui::PushFont(strong,strong->LegacySize);
+ImGui::PushStyleVar(ImGuiStyleVar_Alpha,fade);
+ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,S(19));
+ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{S(16),(S(38)-strong->LegacySize)/2});
+ImGui::PushStyleColor(ImGuiCol_FrameBg,raised);
+ImGui::PushStyleColor(ImGuiCol_Text,white);
+ImGui::SetCursorScreenPos({x,at});
+ImGui::SetNextItemWidth(S(220));
+bool enter=ImGui::InputTextWithHint(id,hint,into,room,flags|ImGuiInputTextFlags_EnterReturnsTrue);
+ImGui::PopStyleColor(2);
+ImGui::PopStyleVar(3);
+ImGui::PopFont();
+return enter;
+};
+auto go=[&](const char* name,bool full,bool enter){
+bool pressed_=button(tool?name:"Download tool##direct way",{x+S(232),at},{S(tool?120:170),S(38)},1,!working&&(full||!tool));
+if(!tool&&pressed_&&!working){job([]{getUsbTool(tell);headsetEvent();});return false;}
+return tool&&full&&!working&&(pressed_||enter);
+};
+if(way==0){
 at=rule(x,at,in,"1.  Turn on developer mode. In the Meta Horizon app on your phone, open your headset's settings and look for Developer mode. Meta asks you to verify your account first.");
-at=rule(x,at,in,"2.  Connect the headset to this PC and put it on. Choose Always allow from this computer.");
-at=rule(x,at,in,"3.  ApkVR copies its games into the folder "+directLabel+". From there you can play them or save their .apk.");
+at=rule(x,at,in,"2.  Connect the headset to this PC with a cable that carries data and put it on. Choose Always allow from this computer.");
+at=rule(x,at,in,"3.  ApkVR copies its games into the folder "+directLabel+". Paid games this headset bought come over too and only run while it is connected.");
+video("Watch: developer mode",L"https://www.youtube.com/watch?v=GNeMzIY7Qgc");
+video("Watch: USB debugging",L"https://www.youtube.com/watch?v=6K9Ibip2DcU");
+}else if(way==1){
+at=rule(x,at,in,"1.  No cable needed. Turn on developer mode in the Meta Horizon phone app, with the headset and this PC on the same Wi-Fi.");
+at=rule(x,at,in,"2.  In the headset, open Android's developer settings, turn on Wireless debugging and choose Pair device with pairing code. The headset's own Settings does not list this page, and some headset software hides it.");
+at=rule(x,at,in,"3.  Type the 6 digits while the headset still shows them. Paid games stop if the headset falls asleep.");
 at+=S(4);
-text(small,{x,at},silver,"Paid games this headset bought come over too and only run while it is plugged in. Others stay put, with no strike.",in);
+bool enter=entry("##pairing code","6-digit code",code,7,ImGuiInputTextFlags_CharsDecimal);
+if(go("Pair##wifi",strlen(code)==6,enter)){
+std::string typed=code;
+code[0]=0;
+job([typed]{
+std::string trouble=headsetPair(typed);
+say(trouble.empty()?"Paired with your Quest over Wi-Fi.":trouble,!trouble.empty());
+});
+}
+video("Watch: the pairing screen",L"https://www.youtube.com/watch?v=dih-l9zFbOs");
+}else if(way==2){
+at=rule(x,at,in,"1.  For a headset that already has wireless ADB on, from SideQuest or an earlier cable. Both on the same Wi-Fi.");
+at=rule(x,at,in,"2.  Type the headset's address, then choose Always allow in the headset if it asks.");
+at=rule(x,at,in,"3.  Free games only this way. Paid games need the cable or a pairing code.");
+at+=S(4);
+bool enter=entry("##headset address","192.168.1.20:5555",address,sizeof(address),ImGuiInputTextFlags_None);
+if(go("Connect##wifi",address[0]!=0,enter)){
+std::string typed=address;
+job([typed]{
+std::string trouble=headsetConnect(typed);
+say(trouble.empty()?"Connected over Wi-Fi.":trouble,!trouble.empty());
+});
+}
+video("Watch: finding the address",L"https://www.youtube.com/watch?v=5caD2TdLyzM");
+}else{
+Sending s=sending();
+at=rule(x,at,in,"Send .apk and .obb files you already have on the headset or a phone. No developer mode and no data cable. Games installed from the Meta Store are not files you can pick.");
+at=rule(x,at,in,"1.  Join the same Wi-Fi as this PC and open the browser on the headset or phone.");
+at=rule(x,at,in,"2.  Go to this address. If Windows asks, allow ApkVR on private networks.");
+text(title,{x,at},white,!s.on?"Not running":s.address.empty()?"This PC is not on a network":s.address);
+at+=S(40);
+at=rule(x,at,in,"3.  Type this code, choose your files and press Send.");
+text(title,{x,at},white,s.on?s.code:"----");
+at+=S(42);
+if(!s.status.empty())text(small,{x,at},silver,s.status,in);
+}
 return;
 }
 y=list+S(15);
@@ -1331,12 +1473,12 @@ case Grab::busy:note=g.done>=g.bytes?g.note:g.note+", "+size(g.done)+" of "+size
 case Grab::added:note+=g.note.empty()?", in your library":", in your library, "+g.note;break;
 case Grab::removed:note+=", you removed it from the library";call="Copy";break;
 case Grab::flat:note+=", not a VR app";call="Copy";break;
-case Grab::paid:note="Costs "+g.note+" and this headset did not buy it, so it stays";break;
+case Grab::paid:note="Costs "+g.note+(hs.serial.find(':')==std::string::npos?" and this headset did not buy it, so it stays":". Paid games need the cable or a pairing code");break;
 case Grab::unpriced:note="Its price can't be checked right now. Is this PC online?";break;
 case Grab::full:note="Needs "+size(g.bytes*3/2+(2LL<<30))+" of free space on the drive of the games folder";call="Try again";break;
 case Grab::failed:note=g.note;call="Try again";break;
 }
-float gap=S(60),wide_=in-gap-(call?S(128):mine?S(g.progress?388:258):S(8));
+float gap=S(60),wide_=in-gap-(call?S(128):mine?S((g.progress?388:258)+(headsetHasSend(g.package)?130:0)):S(8));
 text(strong,{x+gap,y+S(13)},white,fit(strong,g.name,wide_));
 text(small,{x+gap,y+S(35)},musty,fit(small,note,wide_));
 fade=old;
@@ -1350,6 +1492,13 @@ if(button((call+id).c_str(),{x+in-S(116),y+S(14)},{S(116),S(38)}))askGrab(g.pack
 }else if(mine){
 if(button(("Save APK"+id).c_str(),{x+in-S(116),y+S(14)},{S(116),S(38)},0,!working)){saving=g.package;PostMessageW(window,WM_APP+4,0,0);}
 if(g.progress&&!g.update&&button(("Get progress"+id).c_str(),{x+in-S(116)-S(94)-S(130),y+S(14)},{S(120),S(38)},0,!working&&playing.empty()))askProgress(g.package);
+if(headsetHasSend(g.package)){
+static std::string sure;
+if(button(((sure==g.package?"Replace it?":"Send progress")+id).c_str(),{x+in-S(116)-S(94)-S(g.progress?260:130),y+S(14)},{S(120),S(38)},sure==g.package?2:0,!working&&playing.empty())){
+if(sure==g.package){askSend(g.package);sure.clear();}
+else sure=g.package;
+}
+}
 if(button(("Show"+id).c_str(),{x+in-S(116)-S(94),y+S(14)},{S(84),S(38)})){page=libraryPage;jump=g.package;reload=true;}
 }
 }
@@ -1370,6 +1519,7 @@ static const std::vector<Group> all{
 {"Start in fullscreen","F11 switches while you play",L"full",0,toggle},
 {"Sync to monitor","Stops tearing, adds a little delay",L"vsync",0,toggle},
 {"Speed and memory counter","Small numbers in the top left corner of the game",L"counter",0,toggle},
+{"Instant replay","F7 saves the last half minute. Costs some speed while on",L"replay",0,toggle},
 {"Hide ApkVR while playing","It comes back when you close the game",L"hide",0,toggle}}},
 {"Microphone",{
 {"Microphone","For games with voice chat or voice controls. N mutes it while you play",L"mic",1,toggle},
@@ -1490,7 +1640,7 @@ y+=S(40);
 y+=S(4);
 if(button("Open games folder",{x,y},{S(180),S(38)}))ShellExecuteW(window,L"open",home().c_str(),nullptr,nullptr,SW_SHOWNORMAL);
 if(button("Reset settings",{x+S(192),y},{S(150),S(38)}))resetSettings();
-if(button("What's new",{x,y+S(48)},{S(180),S(38)}))startNews();
+if(button("What's new",{x,y+S(48)},{S(180),S(38)}))startChanges();
 if(button(update.version.empty()?"Check for updates":("Update to "+update.version+"##bottom").c_str(),{x+S(354),y},{S(176),S(38)},update.version.empty()?0:1,!working)){if(update.version.empty())seekUpdate(true);else takeUpdate();}
 text(small,{x+S(546),y+S(3)},musty,"Changes reach a game the next time you press Play");
 static const std::string own="This is ApkVR "+ownVersion();
@@ -1545,6 +1695,17 @@ if(busyFrames>0&&io.DeltaTime<.5f)pace0+=(io.DeltaTime-pace0)*.08f;
 if(pace0>.09f)slowCard=true;
 look();
 headsetOpen(page==directPage);
+if(page==directPage&&setting(L"directway",0)==3){if(!working)sendStart(home()/L"sent",wake);}
+else if(!sendBusy())sendStop();
+if(!working){
+static bool adding;
+if(auto got=sentFiles();!got.empty()){adding=true;add(got);}
+else if(adding&&!sendBusy()){
+adding=false;
+std::error_code ec;
+fs::remove_all(home()/L"sent",ec);
+}
+}
 Motion::moving=false;
 ImGui::SetNextWindowPos({0,0});
 ImGui::SetNextWindowSize(io.DisplaySize);
@@ -1774,8 +1935,7 @@ ImGui::End();
 fade=1;
 layer=false;
 if(newsShowing()){
-drawNews(dpi,title,body,{M+S(18),M+S(15)},S(27));
-Motion::moving=true;
+if(drawNews(dpi,title,body,strong,marks,{M+S(18),M+S(15)},S(27)))Motion::moving=true;
 }
 if(!ImGui::IsMouseDown(0))pressed.clear();
 if(Motion::moving)busyFrames=std::max(busyFrames,2);
@@ -1804,6 +1964,7 @@ body=load({L"segoeui.ttf",L"arial.ttf"},16);
 strong=load({L"seguisb.ttf",L"segoeuib.ttf",L"arialbd.ttf"},16);
 title=load({L"seguisb.ttf",L"segoeuib.ttf",L"arialbd.ttf"},25);
 small=load({L"segoeui.ttf",L"arial.ttf"},14);
+if(GetFileAttributesW((dir/L"segmdl2.ttf").c_str())!=INVALID_FILE_ATTRIBUTES)marks=io.Fonts->AddFontFromFileTTF(utf8(dir/L"segmdl2.ttf").c_str(),std::round(18*dpi));
 }
 static int sinceStart(){
 FILETIME a,b,c,d,n;
@@ -1855,7 +2016,8 @@ std::wstring s((wchar_t*)c->lpData,c->cbData/2);
 std::vector<fs::path> list;
 for(size_t p=0;p<s.size();){size_t e=s.find(L'\n',p);if(e==std::wstring::npos)e=s.size();if(e>p)list.push_back(s.substr(p,e-p));p=e+1;}
 SetForegroundWindow(h);
-add(list,true);
+if(c->dwData==2)runNamed(narrow(s));
+else add(list,true);
 return 1;
 }
 case WM_APP+1:add(choose());return 0;
@@ -1884,7 +2046,8 @@ int WINAPI wWinMain(HINSTANCE self,HINSTANCE,PWSTR,int){
 int n=0;
 auto** v=CommandLineToArgvW(GetCommandLineW(),&n);
 std::vector<fs::path> files;
-for(int i=1;i<n;i++)if(v[i][0]!=L'-'){std::error_code ec;files.push_back(fs::absolute(v[i],ec));}
+std::wstring run=n>=3&&!lstrcmpW(v[1],L"--run")?v[2]:L"";
+for(int i=run.empty()?1:3;i<n;i++)if(v[i][0]!=L'-'){std::error_code ec;files.push_back(fs::absolute(v[i],ec));}
 std::wstring play=n>=3&&!lstrcmpW(v[1],L"--play")?v[2]:L"";
 bool worn=n>=4&&!lstrcmpW(v[3],L"--headset");
 LocalFree(v);
@@ -1897,6 +2060,8 @@ std::wstring s;
 for(auto& f:files)s+=f.wstring()+L"\n";
 COPYDATASTRUCT c{1,(DWORD)(s.size()*2),s.data()};
 if(!s.empty())SendMessageW(other,WM_COPYDATA,0,(LPARAM)&c);
+COPYDATASTRUCT named{2,(DWORD)(run.size()*2),run.data()};
+if(!run.empty())SendMessageW(other,WM_COPYDATA,0,(LPARAM)&named);
 return 0;
 }
 OleInitialize(nullptr);
@@ -1977,15 +2142,17 @@ GetClientRect(window,&r);
 resizeW=r.right;
 resizeH=r.bottom;
 render();
-if(!shut&&setting(L"news",0)<200){
-std::error_code ec;
-if(used&&!files.size())startNews();
-else if(!used)saveSetting(L"news",200);
+if(!shut&&setting(L"news",0)<210){
+if(used&&files.empty()&&run.empty()){
+if(setting(L"news",0)<200)startNews();
+else startChanges();
+}else if(!used)saveSetting(L"news",210);
 }
 {std::ofstream f(home()/L"logs"/L"start.txt");f<<"window "<<seen<<", fonts "<<fontsAt<<", graphics card "<<cardAt<<", glass "<<glassAt<<", first picture "<<sinceStart()<<" ms after opening\n";}
 if(elevated())say("ApkVR is running as administrator, so Windows blocks dropping files on it. Use Add APK, or reopen it normally.",false);
 if(!files.empty()&&!shut)add(files,true);
 checkGames();
+if(!run.empty())runNamed(narrow(run));
 sweepUpdate();
 seekUpdate(false);
 watchHeadset([]{

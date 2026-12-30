@@ -41,6 +41,19 @@ Games that cost money on the Meta store come over only if this headset installed
 
 Once a headset has been plugged in, apkvr remembers the games it bought, so adding one of them again later gives no strike. It still only runs while that headset is plugged in. If a Quest is connected but apkvr cannot read it yet (USB debugging not allowed), a paid game is not added and gives no strike.
 
+### Without a data cable
+
+**Get games over**, at the top of the DirectLoad page, has four ways:
+
+- **Cable**: a USB data cable.
+- **Code**: wireless debugging on the headset, paired with its six-digit code. Some Quest software versions don't show that screen.
+- **Address**: type the headset's address, or press **Go wireless** while it is plugged in. Paid games don't run this way.
+- **Browser**: open the address ApkVR shows, on the headset or a phone on the same network, and upload the game files.
+
+Paid games run over the cable or a paired connection. Over Wi-Fi the headset is kept awake on its charger while the game runs, and the game waits a minute for a lost connection before it pauses.
+
+**Send progress** puts a game's save from this PC back on the headset, after copying the headset's own save to the PC.
+
 ## Search
 
 Type in the library and it shows matching games from all folders. `Enter` starts the first one, `Esc` clears it.
@@ -85,6 +98,8 @@ Games that ask for the microphone get it. Settings has the device, volume and a 
 
 ## Pictures and clips
 
+Turn on **Instant replay** in Settings and `F7` saves the last 30 seconds.
+
 `F8` saves a picture to `Pictures\ApkVR`. `F9` starts and stops an MP4 with the PC's sound in `Videos\ApkVR`.
 
 ## You and your Meta account
@@ -96,6 +111,8 @@ Games on the PC don't see a Meta sign-in. Meta gives it to a game only inside th
 ## Saves, space and updates
 
 - **More** on a game backs up its save to one file and restores it.
+- A backup is also made before a launch when the save has changed. The last five are kept, for games with up to 256 MB of data.
+- **More**, **Desktop shortcut** starts a game from your desktop.
 - **Remove** offers **Delete, keep it in OneDrive**. The game's files move to `ApkVR games` in that folder, OneDrive frees the space after uploading, and **Get back** in the library brings the game back. Without OneDrive you choose the folder of another service, like Google Drive or Dropbox. Nothing goes to a public site.
 - Windows compresses apkvr's copies of games on the disk. Settings can turn that off. Your own files are not touched.
 - **Clean up** in Settings removes old logs, caches and leftovers of deleted games.
@@ -103,6 +120,8 @@ Games on the PC don't see a Meta sign-in. Meta gives it to a game only inside th
 - Missing or damaged engine files are put back by themselves.
 
 ## When a game doesn't run
+
+**More**, then **Fix this game** tries up to seven setups and keeps the one that shows a picture. Close the game to stop.
 
 If a game stops before its first picture, ApkVR starts it again by itself with a more exact ARM translator, then with a careful one, and keeps the one that works. More, then How it runs, sets it by hand:
 

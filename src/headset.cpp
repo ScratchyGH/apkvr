@@ -10,7 +10,7 @@
 #include <thread>
 static std::mutex door;
 static Headset seen;
-static std::set<std::string> asked,wanted;
+static std::set<std::string> asked,wanted,given;
 static HANDLE bell;
 static std::atomic<bool> tabOpen;
 static std::function<void()> changed;
@@ -33,6 +33,13 @@ void askProgress(const std::string& package){
 {
 std::lock_guard<std::mutex> g(door);
 wanted.insert(package);
+}
+headsetEvent();
+}
+void askSend(const std::string& package){
+{
+std::lock_guard<std::mutex> g(door);
+given.insert(package);
 }
 headsetEvent();
 }
@@ -106,7 +113,7 @@ while((n=recv(w.s,b,sizeof(b),0))>0)out.append(b,n);
 return n==0;
 }
 static std::string pull(const std::string& serial,const std::string& from,const fs::path& to,long long size,const std::function<bool(long long)>& moved){
-static const char* lost="The headset was unplugged.";
+static const char* lost="The headset disconnected.";
 Wire w;
 if(!w.open()||!w.ask("host:transport:"+serial)||!w.ask("sync:"))return lost;
 uint32_t n=(uint32_t)from.size();
@@ -131,6 +138,27 @@ if(!moved(head.size)){trouble="Stopped.";break;}
 CloseHandle(f);
 if(trouble.empty()&&have!=size)trouble="A file arrived incomplete.";
 return trouble;
+}
+static std::string push(const std::string& serial,const fs::path& from,const std::string& to){
+static const char* lost="The headset disconnected.";
+Wire w;
+if(!w.open()||!w.ask("host:transport:"+serial)||!w.ask("sync:"))return lost;
+std::string spec=to+",33188";
+uint32_t n=(uint32_t)spec.size();
+if(!w.put("SEND",4)||!w.put(&n,4)||!w.put(spec.data(),n))return lost;
+std::ifstream in(from,std::ios::binary);
+if(!in)return "A save file on this PC could not be read.";
+std::vector<char> b(1<<16);
+for(;;){
+in.read(b.data(),(std::streamsize)b.size());
+n=(uint32_t)in.gcount();
+if(!n)break;
+if(!w.put("DATA",4)||!w.put(&n,4)||!w.put(b.data(),n))return lost;
+}
+uint32_t when=(uint32_t)time(nullptr);
+struct{char id[4];uint32_t size;}head;
+if(!w.put("DONE",4)||!w.put(&when,4)||!w.take(&head,8))return lost;
+return memcmp(head.id,"OKAY",4)?"The headset would not take it.":"";
 }
 struct Plug{bool there=false,door=false,broken=false,meta=false;};
 static Plug plugged(){
@@ -168,9 +196,11 @@ p=e+1;
 return r;
 }
 static bool clean(const std::string& package){return !package.empty()&&package.size()<200&&package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")==std::string::npos&&package.find('.')!=std::string::npos&&package[0]!='.';}
-static std::vector<std::string> usbHeadsets(){
+static bool wireless(const std::string& id){return id.find("_adb-tls-connect._tcp")!=std::string::npos;}
+static std::vector<std::string> headsets(){
 std::vector<std::string> out;
 std::string devices;
+bool cable=plugged().there;
 {
 Wire w;
 if(w.open()&&w.ask("host:devices"))devices=w.block();
@@ -179,11 +209,33 @@ for(auto& l:lines(devices)){
 size_t t=l.find('\t');
 if(t==std::string::npos||l.substr(t+1)!="device")continue;
 std::string id=l.substr(0,t);
-if(id.starts_with("emulator-")||id.find(':')!=std::string::npos)continue;
-out.push_back(id);
+if(id.starts_with("emulator-"))continue;
+if(wireless(id)||(cable&&id.find(':')==std::string::npos))out.push_back(id);
 }
 return out;
 }
+static std::vector<std::pair<std::string,std::string>> nearby(const char* kind){
+std::vector<std::pair<std::string,std::string>> out;
+std::string found;
+{
+Wire w;
+if(w.open()&&w.ask("host:mdns:services"))found=w.block();
+}
+for(auto& l:lines(found)){
+size_t a=l.find('\t'),b=l.rfind('\t');
+if(a==std::string::npos||b==a||l.substr(a+1,b-a-1).find(kind)==std::string::npos)continue;
+out.push_back({l.substr(0,a),l.substr(b+1)});
+}
+return out;
+}
+static void reach(){
+for(auto& [name,address]:nearby("_adb-tls-connect")){
+Wire w;
+if(w.open()&&w.ask("host:connect:"+name+"._adb-tls-connect._tcp"))w.block();
+}
+}
+static fs::path awakeFile(){return home()/L"awake.txt";}
+bool headsetWireless(const std::string& serial){return wireless(serial);}
 static bool online(){
 static std::once_flag once;
 std::call_once(once,[]{WSADATA w;WSAStartup(MAKEWORD(2,2),&w);});
@@ -191,9 +243,107 @@ static std::mutex starting;
 std::lock_guard<std::mutex> g(starting);
 return serve();
 }
+static fs::path pairedFile(){return home()/L"wifi.txt";}
+bool headsetPaired(){
+std::error_code ec;
+return fs::exists(pairedFile(),ec);
+}
+std::string headsetPair(const std::string& code){
+if(code.size()!=6||code.find_first_not_of("0123456789")!=std::string::npos)return "The pairing code is 6 digits.";
+if(!usbToolReady()||!online())return "Download the headset tool first.";
+std::vector<std::pair<std::string,std::string>> found;
+for(int i=0;i<20&&found.empty();i++){
+if(i)Sleep(250);
+found=nearby("_adb-tls-pairing");
+}
+if(found.empty())return "No headset is showing a code. Keep that screen open, on the same Wi-Fi as this PC.";
+for(auto& [name,address]:found){
+Wire w;
+if(!w.open()||!w.ask("host:pair:"+code+":"+address)||!w.block().starts_with("Successfully"))continue;
+std::ofstream(pairedFile(),std::ios::binary)<<"1";
+Sleep(500);
+reach();
+headsetEvent();
+return "";
+}
+return "That code did not match. Ask the headset for a new one.";
+}
+static fs::path addressFile(){return home()/L"wifi-address.txt";}
+static bool homeAddress(std::string& address){
+std::string host=address,port="5555";
+if(size_t c=address.find(':');c!=std::string::npos){host=address.substr(0,c);port=address.substr(c+1);}
+in_addr a{};
+if(inet_pton(AF_INET,host.c_str(),&a)!=1||port.empty()||port.size()>5||port.find_first_not_of("0123456789")!=std::string::npos)return false;
+uint32_t h=ntohl(a.s_addr);
+if(!((h>>24)==10||(h>>20)==0xac1||(h>>16)==0xc0a8||(h>>16)==0xa9fe))return false;
+address=host+":"+port;
+return true;
+}
+static std::string dial(const std::string& address){
+Wire w;
+return w.open()&&w.ask("host:connect:"+address)?w.block():"";
+}
+std::string headsetConnect(const std::string& typed){
+std::string address=typed;
+while(!address.empty()&&address.back()==' ')address.pop_back();
+while(!address.empty()&&address.front()==' ')address.erase(0,1);
+if(!homeAddress(address))return "Type the headset's address on your Wi-Fi, like 192.168.1.20 or 192.168.1.20:5555.";
+if(!usbToolReady()||!online())return "Download the headset tool first.";
+std::string reply=dial(address);
+bool joined=reply.starts_with("connected to")||reply.starts_with("already connected"),ask=reply.starts_with("failed to authenticate");
+if(joined||ask)std::ofstream(addressFile(),std::ios::binary|std::ios::trunc)<<address;
+headsetEvent();
+if(joined)return "";
+if(ask)return "Put the headset on, choose Always allow, then press Connect again.";
+return "Nothing answered at "+address+". Wireless debugging has to be on, on the same Wi-Fi.";
+}
+std::string headsetGoWireless(){
+std::string serial=headset().serial,out,address;
+if(serial.empty()||!run(serial,"ip -f inet addr show wlan0",out))return "The headset disconnected.";
+if(size_t a=out.find("inet ");a!=std::string::npos)address=out.substr(a+5,out.find('/',a)-a-5);
+if(address.empty()||!homeAddress(address))return "Connect the headset to the same Wi-Fi as this PC first.";
+{
+Wire w;
+if(!w.open()||!w.ask("host:transport:"+serial)||!w.ask("tcpip:5555"))return "The headset would not switch to Wi-Fi.";
+char b[128];
+recv(w.s,b,sizeof(b),0);
+}
+std::string trouble;
+for(int i=0;i<8;i++){
+Sleep(750);
+trouble=headsetConnect(address);
+if(trouble.empty())break;
+}
+return trouble;
+}
+void headsetKeepAwake(const std::string& serial){
+std::error_code ec;
+if(!fs::exists(awakeFile(),ec)){
+std::string out;
+if(!run(serial,"settings get global stay_on_while_plugged_in",out))return;
+auto l=lines(out);
+std::string was=!l.empty()&&l[0].size()<3&&l[0].find_first_not_of("0123456789")==std::string::npos?l[0]:"0";
+std::ofstream(awakeFile(),std::ios::binary)<<serial<<"\n"<<was<<"\n";
+}
+std::string out;
+run(serial,"svc power stayon true; am broadcast -a com.oculus.vrpowermanager.prox_close",out);
+}
+void headsetSleepAgain(){
+std::error_code ec;
+if(!fs::exists(awakeFile(),ec)||!online())return;
+std::string serial,was;
+{
+std::ifstream in(awakeFile(),std::ios::binary);
+std::getline(in,serial);
+std::getline(in,was);
+}
+if(was.empty()||was.find_first_not_of("0123456789")!=std::string::npos)was="0";
+std::string out;
+if(run(serial,"settings put global stay_on_while_plugged_in "+was+"; am broadcast -a com.oculus.vrpowermanager.automation_disable; echo done",out)&&out.find("done")!=std::string::npos)fs::remove(awakeFile(),ec);
+}
 bool headsetThere(const std::string& serial){
-if(!plugged().there||!online())return false;
-for(auto& id:usbHeadsets())if(id==serial)return true;
+if(!online())return false;
+for(auto& id:headsets())if(id==serial)return true;
 return false;
 }
 static std::mutex noted;
@@ -248,9 +398,16 @@ if(clean(package)&&!headsetKnows(package))fromStore(id,package);
 Proof headsetProof(const std::string& package,std::string* serial){
 if(!clean(package))return Proof::other;
 if(!usbToolReady())return Proof::unset;
-if(!plugged().there||!online())return Proof::absent;
+bool paired=headsetPaired();
+if((!plugged().there&&!paired)||!online())return Proof::absent;
+auto ids=headsets();
+for(int i=0;paired&&ids.empty()&&i<15;i++){
+reach();
+Sleep(200);
+ids=headsets();
+}
 Proof result=Proof::absent;
-for(auto& id:usbHeadsets()){
+for(auto& id:ids){
 if(!metaMade(id))continue;
 result=Proof::other;
 if(fromStore(id,package)){
@@ -263,7 +420,7 @@ return result;
 bool headsetUnread(){
 if(!plugged().meta)return false;
 if(!usbToolReady()||!online())return true;
-for(auto& id:usbHeadsets())if(metaMade(id))return false;
+for(auto& id:headsets())if(metaMade(id))return false;
 return true;
 }
 static std::string guess(const std::string& package){
@@ -393,6 +550,10 @@ fs::create_directories(place.parent_path(),ec);
 fs::rename(stage,place,ec);
 return ec?"The games folder is not writable.":"";
 }
+bool headsetHasSend(const std::string& package){
+std::error_code ec;
+return fs::exists(progressPlace(package),ec);
+}
 static void fetchProgress(const std::string& serial,HeadsetGame g){
 auto set=[&](auto f){change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package)f(x);});};
 set([](HeadsetGame& x){x.state=Grab::busy;x.done=0;x.note="Copying its progress";});
@@ -401,6 +562,63 @@ std::string trouble=bringProgress(serial,g,[&](long long n){
 if(GetTickCount64()-told>60){told=GetTickCount64();set([&](HeadsetGame& x){x.done=x.bytes*n/std::max(1LL,g.progress);});}
 });
 set([&](HeadsetGame& x){x.state=Grab::added;x.done=0;x.note=trouble.empty()?"its progress is here now":trouble;});
+}
+static std::string takeProgress(const std::string& serial,const HeadsetGame& g,const std::function<void(long long)>& moved){
+fs::path place=progressPlace(g.package),kept=home()/L"headset-save-before"/path8(g.package);
+std::string root="/sdcard/Android/data/"+g.package,out;
+std::error_code ec;
+if(!clean(g.package)||!fs::exists(place,ec))return "There is no progress on this PC yet.";
+if(!run(serial,"[ -d "+root+" ] && echo yes; am force-stop "+g.package+"; find "+root+" -type f ! -path '*/cache/*' -exec stat -c '%s %n' {} + 2>/dev/null",out))return "The headset disconnected.";
+auto found=lines(out);
+if(found.empty()||found[0]!="yes")return "Open the game on the headset once first.";
+fs::remove_all(kept,ec);
+for(auto& l:found){
+size_t e=l.find(' ');
+if(e==std::string::npos||l.find_first_not_of("0123456789")!=e)continue;
+std::string from=l.substr(e+1);
+if(!from.starts_with(root+"/"))continue;
+fs::path rel;
+std::string rest=from.substr(root.size()+1);
+bool fine=true;
+for(size_t p=0;p<rest.size();){
+size_t a=std::min(rest.find('/',p),rest.size());
+std::string part=rest.substr(p,a-p);
+if(part.empty()||part=="."||part=="..")fine=false;
+rel/=wide(leaf(part));
+p=a+1;
+}
+if(!fine||rel.empty())continue;
+fs::create_directories((kept/rel).parent_path(),ec);
+std::string trouble=pull(serial,from,kept/rel,strtoll(l.c_str(),nullptr,10),[](long long){return true;});
+if(!trouble.empty())return "The Quest's own save could not be copied first, so nothing was changed.";
+}
+long long done=0,total=1;
+std::vector<fs::path> files;
+for(auto& f:fs::recursive_directory_iterator(place,fs::directory_options::skip_permission_denied,ec)){
+std::error_code e;
+if(!f.is_regular_file(e))continue;
+if(utf8(*f.path().lexically_relative(place).begin())=="cache")continue;
+files.push_back(f.path());
+total+=(long long)f.file_size(e);
+}
+for(auto& f:files){
+std::u8string rel=f.lexically_relative(place).generic_u8string();
+std::string trouble=push(serial,f,root+"/"+std::string(rel.begin(),rel.end()));
+if(!trouble.empty())return trouble+" The Quest's old save is kept in the games folder, under headset-save-before.";
+std::error_code e;
+done+=(long long)fs::file_size(f,e);
+moved(done*1000/total);
+}
+return files.empty()?"There is no progress on this PC yet.":"";
+}
+static void giveProgress(const std::string& serial,HeadsetGame g){
+auto set=[&](auto f){change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package)f(x);});};
+set([](HeadsetGame& x){x.state=Grab::busy;x.done=0;x.note="Sending progress to the headset";});
+ULONGLONG told=0;
+std::string trouble=takeProgress(serial,g,[&](long long part){
+if(GetTickCount64()-told>60){told=GetTickCount64();set([&](HeadsetGame& x){x.done=x.bytes*part/1000;});}
+});
+set([&](HeadsetGame& x){x.state=Grab::added;x.done=0;x.note=trouble.empty()?"its progress is on the Quest now":trouble;});
 }
 static void fetchGame(const std::string& serial,HeadsetGame g){
 auto set=[&](auto f){change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package)f(x);});};
@@ -467,13 +685,21 @@ if(l!=Link::ready&&l!=Link::reading){h.games.clear();h.serial.clear();}
 }
 static bool look(){
 Plug plug=plugged();
-if(!plug.there&&!tabOpen){link(Link::none);return false;}
+if(!plug.there&&!tabOpen&&!(headsetPaired()&&headset().link==Link::ready)){link(Link::none);return false;}
 if(!online()){link(usbToolReady()?plug.there?Link::joining:Link::none:Link::tool,"",plug.there?"plugged":"");return plug.there;}
 std::string devices,serial,out;
 bool locked=false,joining=false;
 {
 Wire w;
 if(w.open()&&w.ask("host:devices"))devices=w.block();
+}
+if(headsetPaired()&&devices.find("_adb-tls-connect")==std::string::npos)reach();
+static ULONGLONG tried;
+if(tabOpen&&devices.find('\t')==std::string::npos&&GetTickCount64()-tried>15000){
+std::string last;
+std::ifstream(addressFile(),std::ios::binary)>>last;
+if(homeAddress(last))dial(last);
+tried=GetTickCount64();
 }
 for(auto& l:lines(devices)){
 size_t t=l.find('\t');
@@ -496,7 +722,7 @@ change([&](Headset& h){h.serial=id;h.name=l[1];h.trouble.clear();h.games.clear()
 }
 if(serial.empty()){
 link(locked?Link::locked:joining||(plug.door&&!plug.broken)?Link::joining:plug.door?Link::driver:plug.there?Link::off:Link::none);
-return plug.there||locked||joining;
+return plug.there||locked||joining||headsetPaired();
 }
 static std::string listed;
 static ULONGLONG when;
@@ -519,6 +745,16 @@ if(!now.games.empty()&&g.state!=Grab::unpriced&&std::any_of(now.games.begin(),no
 price(g);
 change([&](Headset& h){for(auto& x:h.games)if(x.package==g.package){x.name=g.name;x.note=g.note;x.state=g.state;}});
 }
+}
+if(std::error_code ec;fs::exists(awakeFile(),ec)&&!FindWindowW(L"apkvrGame",nullptr))headsetSleepAgain();
+{
+HeadsetGame give;
+{
+std::lock_guard<std::mutex> g(door);
+for(auto& x:seen.games)if(given.count(x.package)&&x.state==Grab::added){give=x;break;}
+given.erase(give.package);
+}
+if(!give.package.empty()){giveProgress(serial,give);headsetEvent();return true;}
 }
 bool itself=setting(L"direct",1);
 HeadsetGame next;

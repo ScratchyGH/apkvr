@@ -2,6 +2,9 @@
 #include "store.h"
 #include "tune.h"
 #include <winver.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wincodec.h>
 #include <zlib.h>
 #include <algorithm>
 #include <set>
@@ -213,6 +216,91 @@ fs::create_directories(to.parent_path(),e);
 fs::rename(stage/name,to);
 }
 fs::remove_all(stage,ec);
+}
+fs::path autoSaves(const std::string& package){return home()/L"autosaves"/path8(package);}
+void autoBackUp(const Game& g){
+std::error_code ec;
+long long total=0;
+fs::file_time_type newest{};
+for(auto& root:{inner(g.package),outer(g.package)})for(auto& f:fs::recursive_directory_iterator(root,fs::directory_options::skip_permission_denied,ec)){
+std::error_code e;
+if(!f.is_regular_file(e)||skipped(f.path().lexically_relative(root)))continue;
+total+=(long long)f.file_size(e);
+newest=std::max(newest,f.last_write_time(e));
+}
+if(!total||total>(256ll<<20))return;
+fs::path dir=autoSaves(g.package);
+fs::create_directories(dir,ec);
+std::vector<fs::path> had;
+for(auto& f:fs::directory_iterator(dir,ec))if(f.path().extension()==L".apkvrsave")had.push_back(f.path());
+std::sort(had.begin(),had.end());
+if(!had.empty()){
+std::error_code e;
+if(fs::last_write_time(had.back(),e)>=newest&&!e)return;
+}
+SYSTEMTIME t;
+GetLocalTime(&t);
+wchar_t name[64];
+swprintf(name,64,L"%04d-%02d-%02d %02d-%02d-%02d.apkvrsave",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
+backUp(g,dir/name,[](const std::string&,float){});
+had.push_back(dir/name);
+for(size_t i=0;i+5<had.size();i++)fs::remove(had[i],ec);
+}
+static bool iconFile(const fs::path& from,const fs::path& to){
+IWICImagingFactory* f=nullptr;
+IWICBitmapDecoder* d=nullptr;
+IWICBitmapFrameDecode* one=nullptr;
+IWICBitmapScaler* scaled=nullptr;
+IWICFormatConverter* plain=nullptr;
+IStream* memory=nullptr;
+IWICBitmapEncoder* e=nullptr;
+IWICBitmapFrameEncode* k=nullptr;
+WICPixelFormatGUID format=GUID_WICPixelFormat32bppBGRA;
+bool ok=SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&f)))&&SUCCEEDED(f->CreateDecoderFromFilename(from.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&d))&&SUCCEEDED(d->GetFrame(0,&one))&&SUCCEEDED(f->CreateBitmapScaler(&scaled))&&SUCCEEDED(scaled->Initialize(one,256,256,WICBitmapInterpolationModeFant))&&SUCCEEDED(f->CreateFormatConverter(&plain))&&SUCCEEDED(plain->Initialize(scaled,format,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom))&&SUCCEEDED(CreateStreamOnHGlobal(nullptr,TRUE,&memory))&&SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng,nullptr,&e))&&SUCCEEDED(e->Initialize(memory,WICBitmapEncoderNoCache))&&SUCCEEDED(e->CreateNewFrame(&k,nullptr))&&SUCCEEDED(k->Initialize(nullptr))&&SUCCEEDED(k->SetSize(256,256))&&SUCCEEDED(k->SetPixelFormat(&format))&&SUCCEEDED(k->WriteSource(plain,nullptr))&&SUCCEEDED(k->Commit())&&SUCCEEDED(e->Commit());
+if(ok){
+STATSTG s{};
+HGLOBAL g=nullptr;
+ok=SUCCEEDED(memory->Stat(&s,STATFLAG_NONAME))&&SUCCEEDED(GetHGlobalFromStream(memory,&g));
+if(ok){
+uint32_t bytes=(uint32_t)s.cbSize.QuadPart;
+std::string head;
+le(head,0,2);le(head,1,2);le(head,1,2);le(head,0,4);le(head,1,2);le(head,32,2);le(head,bytes,4);le(head,22,4);
+auto* p=(const char*)GlobalLock(g);
+std::ofstream out(to,std::ios::binary|std::ios::trunc);
+out<<head;
+if(p)out.write(p,bytes);
+GlobalUnlock(g);
+ok=p&&(bool)out;
+}
+}
+for(IUnknown* u:std::initializer_list<IUnknown*>{k,e,memory,plain,scaled,one,d,f})if(u)u->Release();
+return ok;
+}
+bool putOnDesktop(const Game& g){
+PWSTR p=nullptr;
+if(FAILED(SHGetKnownFolderPath(FOLDERID_Desktop,0,nullptr,&p))){CoTaskMemFree(p);return false;}
+fs::path desktop=p;
+CoTaskMemFree(p);
+std::wstring name;
+for(wchar_t c:wide(g.name))if(c>=32&&!wcschr(L"<>:\"/\\|?*",c))name+=c;
+while(!name.empty()&&(name.back()==L' '||name.back()==L'.'))name.pop_back();
+if(name.empty())name=wide(g.package);
+std::error_code ec;
+fs::path icon=home()/L"shortcuts"/path8(g.package+".ico");
+fs::create_directories(icon.parent_path(),ec);
+bool own=!g.icon.empty()&&iconFile(g.icon,icon);
+IShellLinkW* link=nullptr;
+IPersistFile* file=nullptr;
+if(FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))))return false;
+fs::path me=selfPath();
+link->SetPath(me.c_str());
+link->SetArguments((L"--run "+wide(g.package)).c_str());
+link->SetWorkingDirectory(me.parent_path().c_str());
+link->SetIconLocation(own?icon.c_str():me.c_str(),0);
+bool ok=SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))&&SUCCEEDED(file->Save((desktop/(name+L".lnk")).c_str(),TRUE));
+if(file)file->Release();
+link->Release();
+return ok;
 }
 std::string ownVersion(){
 HRSRC r=FindResourceW(nullptr,MAKEINTRESOURCEW(1),MAKEINTRESOURCEW(16));

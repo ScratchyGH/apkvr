@@ -44,7 +44,7 @@ static HWND window;
 static std::string package,label;
 static std::atomic<bool> revealed{false},impatient{false};
 static int64_t startedAt;
-static bool quiet,counter,inHeadset;
+static bool quiet,counter,inHeadset,probing;
 static VrEyes eyes;
 static std::atomic<uint64_t> used{0};
 static void retitle(){
@@ -349,6 +349,7 @@ case WM_KEYDOWN:
 if(l&(1<<30))break;
 w=askedKey((int)w);
 if(w=='N'){quiet=toggleMic();retitle();}
+if(w==VK_F7)wantReplay=true;
 if(w==VK_F8)wantPicture=true;
 if(w==VK_F9){if(recording)recording=false;else startClip(label);retitle();}
 if(w==VK_ESCAPE)capture(false);
@@ -668,6 +669,8 @@ hardware.level=startLevel(hardware);
 loadKeys(id);
 gameName=label;
 counter=setting(L"counter",0);
+if(wchar_t b[4];GetEnvironmentVariableW(L"APKVR_PROBE",b,4))probing=true;
+if(setting(L"replay",0))startReplay(label);
 openSound(wide(loadGame("_all",L"mic")),setting(L"micvolume",100),setting(L"micgate",0),setting(L"mic",1));
 refresh=std::clamp(setting(L"refresh",90),40,240);
 controls.sensitivity=std::clamp(setting(L"sensitivity",100),10,500)/100.0f;
@@ -779,12 +782,18 @@ if(!startEngine(compatible)){report("The engine could not start. Your antivirus 
 if(loadGame(id,L"store")=="headset")std::thread([id]{
 std::string serial;
 int missed=0;
+bool air=false,kept=false;
+ULONGLONG last=0;
 while(!closing){
 bool here=!serial.empty()&&headsetThere(serial);
 if(!here){serial.clear();here=headsetProof(id,&serial)==Proof::owned;}
 missed=here?0:missed+1;
-if(here)lockedOut=false;
-else if(missed>=2)lockedOut=true;
+if(here){
+last=GetTickCount64();
+air=headsetWireless(serial);
+lockedOut=false;
+if(air&&!kept&&!closing){headsetKeepAwake(serial);kept=true;}
+}else if(missed>=2&&(!air||GetTickCount64()-last>60000))lockedOut=true;
 for(int i=0;i<8&&!closing;i++)Sleep(250);
 }
 }).detach();
@@ -1011,6 +1020,21 @@ fs::path icon=home()/L"games"/path8(id+".img");
 vrCard(label,s,icon.wstring());
 }
 }
+if(probing){
+static int64_t lit,first=t;
+static bool judged;
+if(revealed&&pictureLit&&!pictureDark&&!impatient){if(!lit)lit=t;}
+else lit=0;
+bool good=lit&&t-lit>20000000000LL,bad=!good&&((!pictureLit&&t-begin>120000000000LL)||t-first>240000000000LL);
+if(!judged&&(good||bad)){
+judged=true;
+fs::path mark=logFile(id);
+mark.replace_extension(L".probe");
+std::ofstream(mark,std::ios::binary)<<(good?"ok":"no");
+if(good)saveGame(id,L"state","works");
+PostMessageW(window,WM_CLOSE,0,0);
+}
+}
 if(revealed&&!noticed){
 noticed=true;
 status.clear();
@@ -1077,10 +1101,18 @@ rested=begun+cost+std::min<int64_t>(cost>20000000?cost*5:0,400000000);
 }
 }
 if(text.empty()&&firstShown&&nowNs()-firstShown>45000000000LL)saveGame(id,L"state","works");
+if(probing&&!closing){
+fs::path mark=logFile(id);
+mark.replace_extension(L".probe");
+std::error_code ec;
+if(!fs::exists(mark,ec))std::ofstream(mark,std::ios::binary)<<"no";
+}
 closing=true;
 ShowWindow(window,SW_HIDE);
 capture(false);
 stopClip();
+stopReplay();
+headsetSleepAgain();
 closeSound();
 finish(engine);
 if(inHeadset)vrClose();

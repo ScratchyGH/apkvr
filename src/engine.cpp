@@ -1103,12 +1103,12 @@ if(!ready())return {true,"Set up the Android files first."};
 if(std::string price;!allowed(g.package,price)){
 if(headsetUnread())return {true,"ApkVR cannot read your Quest yet. Allow USB debugging in the headset (open DirectLoad once if you never have), then press play again."};
 removeGame(g);
-return {true,warn({g.name+" costs "+price+" on the Meta store, and no plugged in Quest owns it, so ApkVR removed it."},g.package)};
+return {true,warn({g.name+" costs "+price+" on the Meta store, and no connected Quest owns it, so ApkVR removed it."},g.package)};
 }
 if(loadGame(g.package,L"store")=="headset")switch(headsetProof(g.package)){
 case Proof::owned:break;
 case Proof::unset:return {true,g.name+" is locked to your Quest. Open DirectLoad once to set up USB, then plug the Quest in."};
-case Proof::absent:return {true,g.name+" is locked to your Quest. Plug in the headset that bought it, allow USB debugging, then press play."};
+case Proof::absent:return {true,g.name+" is locked to your Quest. Connect the headset that bought it, by USB data cable or Wi-Fi in DirectLoad, then press play."};
 case Proof::other:return {true,"The connected Quest doesn't have "+g.name+" from the Meta store. Plug in the one that bought it."};
 }
 unpackCore([](const std::string&,float){});
